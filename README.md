@@ -103,3 +103,7 @@ deploy/           LaunchAgent and systemd templates, install scripts
 deploy/bootstrap  the setup scripts that testbox admin runs over SSH
 skills/testbox    the agent skill (npx skills add luiseel/testbox)
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).

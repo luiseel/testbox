@@ -2,6 +2,7 @@
   "name": "@testbox/api",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "main": "dist/main.js",
   "scripts": {
     "build": "tsrs -b",
