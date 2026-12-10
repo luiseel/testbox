@@ -16,6 +16,7 @@ type Line = Record<string, unknown> & { type: string };
 
 interface FakeJob {
   id: string;
+  sessionId?: string | null;
   state: string;
   exitCode: number | null;
   error: string | null;
@@ -599,6 +600,37 @@ describe('session status, stop, and logs', () => {
     });
     expect(code).toBe(22);
     expect(summary()).toMatchObject({ sessionId: 'sess_x', exit: 22, reason: 'not_found' });
+  });
+});
+
+describe('status and logs of a session job', () => {
+  it.each([[['status', 'job_s', '--json']], [['logs', 'job_s', '--json']], [['logs', 'job_s', '--follow', '--json']]])(
+    '%j exits 22 with the reason when the session ended the job',
+    async (args) => {
+      fake.jobs.job_s = {
+        id: 'job_s',
+        sessionId: 'sess_1',
+        state: 'cancelled',
+        exitCode: null,
+        error: 'session_stopped',
+      };
+      expect(await cli(args)).toBe(22);
+      expect(summary()).toMatchObject({
+        jobId: 'job_s',
+        state: 'cancelled',
+        exit: 22,
+        reason: 'stopped',
+        hint: 'the session is gone: start a new one with testbox session start',
+      });
+    },
+  );
+
+  it('keeps exit 13 for a cancelled session job that the session did not end, and for a normal job', async () => {
+    fake.jobs.job_s = { id: 'job_s', sessionId: 'sess_1', state: 'cancelled', exitCode: null, error: 'cancelled' };
+    fake.jobs.job_n = { id: 'job_n', sessionId: null, state: 'cancelled', exitCode: null, error: 'session_stopped' };
+    expect(await cli(['status', 'job_s', '--json'])).toBe(13);
+    expect(summary().reason).toBeUndefined();
+    expect(await cli(['status', 'job_n', '--json'])).toBe(13);
   });
 });
 

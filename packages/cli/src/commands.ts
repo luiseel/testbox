@@ -8,6 +8,7 @@ import {
   createId,
   ExitCode,
   exitCodeForJob,
+  exitCodeForSessionJob,
   explainUnsatisfiable,
   fingerprintFromDirectory,
   formatJobSource,
@@ -481,7 +482,7 @@ export class TestboxApp {
       const user = await this.requireUser(false);
       if (!user) return ExitCode.Auth;
       const { job } = await this.api(user).getJob(jobId);
-      const exit = exitCodeForJob(job.state);
+      const { exit, reason } = jobExit(job);
       output.summary({
         jobId: job.id,
         state: job.state,
@@ -489,6 +490,7 @@ export class TestboxApp {
         error: job.error,
         source: job.source ?? undefined,
         exit,
+        ...(reason ? { reason } : {}),
       });
       if (!this.json && job.source) output.info(formatJobSource(job.source));
       return exit;
@@ -507,11 +509,27 @@ export class TestboxApp {
         const body = await api.logs(jobId);
         for (const line of body.lines) output.line(line.stream, line.line);
         const job = await api.getJob(jobId);
-        const exit = exitCodeForJob(job.job.state);
-        output.summary({ jobId, state: job.job.state, exitCode: job.job.exitCode, error: job.job.error, exit });
+        const { exit, reason } = jobExit(job.job);
+        output.summary({
+          jobId,
+          state: job.job.state,
+          exitCode: job.job.exitCode,
+          error: job.job.error,
+          exit,
+          ...(reason ? { reason } : {}),
+        });
         return exit;
       }
-      return await this.follow(api, jobId, output, await this.logFileNearConfig(jobId));
+      // A job of a session has its own exit codes (22 when its session ended it): know it before the stream.
+      const { job } = await api.getJob(jobId);
+      return await this.follow(
+        api,
+        jobId,
+        output,
+        await this.logFileNearConfig(jobId),
+        undefined,
+        Boolean(job.sessionId),
+      );
     } catch (err) {
       return this.fail(output, err);
     }
@@ -861,19 +879,21 @@ export class TestboxApp {
     output: Output,
     log: LogFile | null,
     submitWatch?: { requested: () => boolean; dispose: () => void },
+    sessionJob = false,
   ): Promise<number> {
     const followed = await this.followStream(api, jobId, output, log, submitWatch);
     if (!followed.terminal) {
       output.summary(detachedSummary(jobId, followed.submitDetached ? undefined : followed.logFile));
       return ExitCode.Pass;
     }
-    const exit = exitCodeForJob(followed.terminal.state as JobState);
+    const { exit, reason } = jobExit({ ...followed.terminal, sessionId: sessionJob ? 'session' : null });
     output.summary({
       jobId,
       state: followed.terminal.state,
       exitCode: followed.terminal.exitCode,
       error: followed.terminal.error,
       exit,
+      ...(reason ? { reason } : {}),
       logFile: followed.logFile,
     });
     return exit;
@@ -1161,6 +1181,18 @@ function otherRootsSyncingTo(sessions: MutagenSessionInfo[], stagingRel: string,
 }
 
 /** The summary when the CLI stops following a job that still runs: say how to find it again. */
+/**
+ * The CLI exit of a job, and the session reason for a job that its session ended. A job of a session
+ * (setup, exec, teardown) exits 22 when its session stopped or expired it, and 10 for a failed sync.
+ */
+export function jobExit(job: { state: string; error: string | null; sessionId?: string | null }): {
+  exit: number;
+  reason?: 'stopped' | 'expired';
+} {
+  if (job.sessionId) return exitCodeForSessionJob(job.state as JobState, job.error);
+  return { exit: exitCodeForJob(job.state as JobState) };
+}
+
 export function detachedSummary(jobId: string, logFile?: string): Summary {
   return {
     jobId,
