@@ -123,7 +123,8 @@ describe('session runner', () => {
     expect((await waitTerminal(ctx, read.id)).state).toBe('succeeded');
     expect(await readFile(path.join(out, 'exec.out'), 'utf8')).toBe(`1|none|${read.id}|${session.id}\n`);
     const log = (await ctx.daemon.store.readLogs(read.id, 1)).map((line) => line.line).join('\n');
-    expect(log).toContain('session env: lines not used: TESTBOX_X, bad key');
+    // The bad line is named by its number: it could be a value alone, so its text is never logged.
+    expect(log).toContain('session env: lines not used: TESTBOX_X, line 3');
     expect(log).not.toContain('hiddenvalue');
 
     await stop(ctx, session);
@@ -212,6 +213,10 @@ describe('session runner', () => {
     await delay(300);
     expect(alive(pgid)).toBe(true);
     await expireSessionLeases(first.daemon.store, Date.now() + 60_000);
+    // The API already ended the job (its lease): the process still runs, and the reaper must stop it.
+    await first.daemon.store.expireLeases(Date.now() + 60_000);
+    expect(await first.daemon.store.getJob(server.id)).toMatchObject({ state: 'cancelled', error: 'session_expired' });
+    expect(alive(pgid)).toBe(true);
     const fresh = await startSession(first);
 
     const second = await boot({ reuse: first });
@@ -314,11 +319,91 @@ describe('session runner', () => {
   });
 });
 
+describe('session runner: cancel and failed sync', () => {
+  const open: Array<() => Promise<void>> = [];
+  afterEach(async () => {
+    for (const close of open.splice(0).reverse()) await close();
+  });
+
+  async function bootWith(install: (cwd: string) => Promise<number>): Promise<Ctx> {
+    const dataDir = await mkdtemp(path.join(os.tmpdir(), 'tb-sess-'));
+    const outside = await mkdtemp(path.join(os.tmpdir(), 'tb-sess-out-'));
+    const prefix = `sess_${Math.random().toString(16).slice(2)}`;
+    const workerId = `worker-${prefix}`;
+    const daemon = await startDaemon({
+      redisUrl,
+      keyPrefix: prefix,
+      dataDir,
+      workerId,
+      labels: ['linux', 'node', 'sessions'],
+      heartbeatMs: 200,
+      graceMs: 200,
+      leaseMs: 3_000,
+      sessionPollMs: 50,
+      processImmediately: false,
+      install,
+    });
+    await daemon.store.createUser({ id: OWNER_ID, name: `owner-${prefix}`, role: 'user', createdAt: Date.now() });
+    open.push(async () => {
+      await daemon.stop();
+      await rm(dataDir, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
+    });
+    return { daemon, dataDir, prefix, workerId, outside };
+  }
+
+  const lockfiles = { 'package.json': '{}', 'pnpm-lock.yaml': 'lockfileVersion: 9\n' };
+
+  it('does not start the setup command when the session stops during the dependency install', async () => {
+    const ctx = await bootWith(async () => {
+      await delay(1500);
+      return 0;
+    });
+    const session = await startSession(ctx, { files: lockfiles, setup: `touch ${ctx.outside}/setup.marker` });
+    await ctx.daemon.startProcessing();
+    await waitFor(async () => (await ctx.daemon.store.getJob(session.setupJobId))?.state === 'running');
+    await stop(ctx, session);
+    expect(await waitTerminal(ctx, session.setupJobId)).toMatchObject({ state: 'cancelled', error: 'session_stopped' });
+    await waitSession(ctx, session.id, (s) => s.cleanedAt !== null);
+    expect(await exists(path.join(ctx.outside, 'setup.marker'))).toBe(false);
+  });
+
+  it('ends the session when the dependency install after a sync fails: no exec runs on a broken tree', async () => {
+    let installs = 0;
+    const ctx = await bootWith(async (cwd) => {
+      installs += 1;
+      if (installs > 1) return 1;
+      await mkdir(path.join(cwd, 'node_modules'), { recursive: true });
+      return 0;
+    });
+    const session = await startSession(ctx, { files: lockfiles });
+    await ctx.daemon.startProcessing();
+    await waitSession(ctx, session.id, (s) => s.state === 'ready');
+    const next = await snapshot(ctx, { ...lockfiles, 'pnpm-lock.yaml': 'lockfileVersion: 9\n# changed\n' });
+    const synced = await exec(ctx, session, 'true', { sync: next });
+    const failed = await waitTerminal(ctx, synced.id);
+    expect(failed.state).toBe('failed');
+    expect(failed.error).toMatch(/^sync_failed: dependency install failed/);
+    expect(await waitSession(ctx, session.id, (s) => s.cleanedAt !== null)).toMatchObject({
+      state: 'failed',
+      reason: 'stopped',
+      error: 'sync failed',
+    });
+    expect((await getSession(ctx.daemon.store, session.id))?.snapshotId).not.toBe(next.id);
+  });
+});
+
 describe('session env file', () => {
+  it('never names the text of a line that is not KEY=value', () => {
+    const { dropped } = parseSessionEnv('=hunter2\nhunter2-secret\n9KEY=x\n');
+    expect(dropped).toEqual(['line 1', 'line 2', 'line 3']);
+    expect(dropped.join(' ')).not.toContain('hunter2');
+  });
+
   it('keeps KEY=value lines, a later line wins, and drops reserved and bad keys', () => {
     expect(
       parseSessionEnv('A=1\n# note\n\nB=x=y\nA=2\nTESTBOX_X=1\nMISE_Y=1\nREDIS_URL=r\nbad key=1\nnoequals\n'),
-    ).toEqual({ env: { A: '2', B: 'x=y' }, dropped: ['TESTBOX_X', 'MISE_Y', 'REDIS_URL', 'bad key', 'noequals'] });
+    ).toEqual({ env: { A: '2', B: 'x=y' }, dropped: ['TESTBOX_X', 'MISE_Y', 'REDIS_URL', 'line 9', 'line 10'] });
   });
 });
 

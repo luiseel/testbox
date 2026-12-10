@@ -331,9 +331,10 @@ export class Daemon {
   }
 
   /** mise tools and `node_modules` for a tree, with the log in `job`. A session tree uses it too. */
-  async prepareTree(job: JobRecord, cwd: string): Promise<{ mise: boolean }> {
+  async prepareTree(job: JobRecord, cwd: string, signal?: AbortSignal): Promise<{ mise: boolean }> {
     const mise = await this.useMise(job, cwd);
-    if (mise) await this.miseInstall(job, cwd);
+    if (mise) await this.miseInstall(job, cwd, signal);
+    if (signal?.aborted) throw new Error('cancelled during preparation');
     const fingerprint = await fingerprintFromDirectory(cwd, await probeRuntime());
     const withMise = (argv: string[]) => (mise ? miseExecArgv(argv) : argv);
     const install =
@@ -345,6 +346,7 @@ export class Daemon {
           timeoutMs: 15 * 60 * 1000,
           graceMs: this.opts.graceMs ?? 2_000,
           secrets: secretsFromEnv(this.env),
+          abortSignal: signal,
           shell: { argv: withMise(['pnpm', 'install', '--frozen-lockfile', '--store-dir', storeDir]) },
         });
         return installed.exitCode ?? 1;
@@ -356,6 +358,7 @@ export class Daemon {
       fingerprint,
       install,
     });
+    if (signal?.aborted) throw new Error('cancelled during preparation');
     return { mise };
   }
 
@@ -367,7 +370,7 @@ export class Daemon {
     return false;
   }
 
-  private async miseInstall(job: JobRecord, cwd: string): Promise<void> {
+  private async miseInstall(job: JobRecord, cwd: string, signal?: AbortSignal): Promise<void> {
     const log = this.logWriter(job.id);
     await this.noteLog(job.id, 'stderr', 'mise install');
     const result = await runCommand({
@@ -377,6 +380,7 @@ export class Daemon {
       graceMs: this.opts.graceMs ?? 2_000,
       secrets: secretsFromEnv(this.env),
       shell: { argv: ['mise', 'install'] },
+      abortSignal: signal,
       onLog: (event) => log.write(event.stream, event.text),
     });
     await log.flush();

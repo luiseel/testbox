@@ -170,6 +170,10 @@ export class SessionsService {
     return this.store.withLock(sessionLockName(id), async () => {
       const session = await this.own(owner.id, id);
       if (isFinalSession(session.state) || session.state === 'stopping' || session.stopRequested) throw gone(session);
+      // At its max life the worker ends the session: an exec from now on would only be cancelled.
+      if (Date.now() >= session.expiresAt) {
+        throw new AppError('SESSION_GONE', 'the session reached its max life', 410, 'expired');
+      }
       const sync = input.snapshotId !== undefined;
       const snapshot = await this.ownSnapshot(owner.id, session.workspaceId, input.snapshotId ?? session.snapshotId);
       const background = input.background ?? null;
@@ -204,6 +208,9 @@ export class SessionsService {
           throw new AppError('CONFLICT', `a background exec named ${background} still runs in this session`, 409);
         }
       }
+      // First in, first out: an exec queued in the same millisecond as the last one still comes after it.
+      const last = Math.max(0, ...(await listSessionJobs(this.store, id)).map((entry) => entry.createdAt));
+      job.createdAt = Math.max(job.createdAt, last + 1);
       await this.store.createJob(job);
       await publishSession(this.store, session);
       return job;

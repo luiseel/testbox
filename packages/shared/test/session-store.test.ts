@@ -7,7 +7,9 @@ import {
   createId,
   createSession,
   createSessionInSlot,
+  cancelQueuedSessionJobs,
   deleteSessionData,
+  expireIfLeaseEnded,
   expireSessionLeases,
   freeSlots,
   getSession,
@@ -382,6 +384,63 @@ describe('lost workers', () => {
       expect(await store.getJob(queued.id)).toMatchObject({ state: 'cancelled', error: 'session_expired' });
       expect((await getSession(store, alive.id))?.state).toBe('ready');
       expect((await store.getJob(other.id))?.state).toBe('queued');
+    } finally {
+      await close();
+    }
+  });
+
+  it('does not expire a session whose lease was renewed after the sweep read it', async () => {
+    const { store, close } = await openStore();
+    try {
+      const record = session({ leaseExpiresAt: 1000 });
+      await createSession(store, record);
+      // The sweep read the old lease (1000); the worker renews before the sweep acts.
+      await renewSessionLease(store, record.id, 'w1', 9000);
+      expect(await expireIfLeaseEnded(store, record.id, 5000)).toBe(false);
+      expect((await getSession(store, record.id))?.state).toBe('ready');
+      expect(await expireIfLeaseEnded(store, record.id, 9000)).toBe(true);
+      expect(await getSession(store, record.id)).toMatchObject({
+        state: 'expired',
+        reason: 'expired',
+        error: 'worker lost',
+      });
+      expect(await listLiveSessions(store)).toEqual([]);
+    } finally {
+      await close();
+    }
+  });
+
+  it('never cancels the queued teardown of a session', async () => {
+    const { store, close } = await openStore();
+    try {
+      const record = session({ state: 'expired', reason: 'expired' });
+      await createSession(store, record);
+      const teardown = sessionJob(store.prefix, record.id);
+      const exec = sessionJob(store.prefix, record.id);
+      await store.redis.hset(store.k(`session:${record.id}`), 'teardownJobId', teardown.id);
+      await store.createJob(teardown);
+      await store.createJob(exec);
+      expect(await cancelQueuedSessionJobs(store, record.id, 'session_expired')).toEqual([exec.id]);
+      expect((await store.getJob(teardown.id))?.state).toBe('queued');
+    } finally {
+      await close();
+    }
+  });
+
+  it('ends a session job whose lease expired as session_expired (exit 22), a normal job as timed_out', async () => {
+    const { store, close } = await openStore();
+    try {
+      const record = session();
+      await createSession(store, record);
+      const exec = sessionJob(store.prefix, record.id);
+      const normal = job(store.prefix);
+      for (const entry of [exec, normal]) {
+        await store.createJob(entry);
+        await store.transition(entry.id, ['queued'], 'assigned', { workerId: 'w1', leaseExpiresAt: 1000 });
+      }
+      await store.expireLeases(5000);
+      expect(await store.getJob(exec.id)).toMatchObject({ state: 'cancelled', error: 'session_expired' });
+      expect(await store.getJob(normal.id)).toMatchObject({ state: 'timed_out', error: 'lease_expired' });
     } finally {
       await close();
     }

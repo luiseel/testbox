@@ -9,6 +9,7 @@ import {
   createSnapshot,
   getSession,
   JobStore,
+  nextSessionJobs,
   transitionSession,
   writeRetention,
   type JobRecord,
@@ -943,6 +944,58 @@ describe('sessions: routes', () => {
     ).toBeNull();
   });
 
+  it('keeps the order of execs that the API takes in the same millisecond', async () => {
+    const ctx = await boot({ labels: sessionLabels });
+    open.push(ctx);
+    const alice = await user(ctx, 'alice');
+    const id = (await startSession(ctx, alice.token)).json.session.id as string;
+    const now = Date.now();
+    const spy = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      const ids: string[] = [];
+      for (let i = 0; i < 3; i++) {
+        ids.push(
+          (await call(ctx, alice.token, 'POST', `/v1/sessions/${id}/exec`, { command: `echo ${i}` })).json.job
+            .id as string,
+        );
+      }
+      const store = ctx.app.get<JobStore>(JOB_STORE);
+      const execs = (await nextSessionJobs(store, id)).filter((job) => job.command.startsWith('echo'));
+      expect(execs.map((job) => job.id)).toEqual(ids);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('answers 410 expired for an exec after the max life of the session', async () => {
+    const ctx = await boot({ labels: sessionLabels });
+    open.push(ctx);
+    const alice = await user(ctx, 'alice');
+    const id = (await startSession(ctx, alice.token)).json.session.id as string;
+    const store = ctx.app.get<JobStore>(JOB_STORE);
+    await store.redis.hset(store.k(`session:${id}`), 'expiresAt', String(Date.now() - 1));
+    const late = await call(ctx, alice.token, 'POST', `/v1/sessions/${id}/exec`, { command: 'true' });
+    expect(late.status).toBe(410);
+    expect(late.json.error).toMatchObject({ code: 'SESSION_GONE', reason: 'expired' });
+  });
+
+  it('keeps a final session that its worker did not clean yet, while that worker is registered', async () => {
+    const ctx = await boot({ labels: sessionLabels, capacity: 2 });
+    open.push(ctx);
+    const alice = await user(ctx, 'alice');
+    const id = (await startSession(ctx, alice.token)).json.session.id as string;
+    const store = ctx.app.get<JobStore>(JOB_STORE);
+    await transitionSession(store, id, ['starting'], 'expired', { reason: 'expired', error: 'worker lost' });
+    const cleanup = ctx.app.get(CleanupService);
+    const later = Date.now() + 365 * 24 * 60 * 60 * 1000;
+    await cleanup.runOnce(later);
+    expect(await getSession(store, id)).not.toBeNull();
+    await store.redis.srem(store.k('workers'), `worker-${ctx.prefix}`);
+    await store.redis.del(store.k(`worker:worker-${ctx.prefix}`));
+    await cleanup.runOnce(later);
+    expect(await getSession(store, id)).toBeNull();
+  });
+
   it('cleans a final session after its retention and keeps a live one', async () => {
     const ctx = await boot({ labels: sessionLabels, capacity: 2 });
     open.push(ctx);
@@ -951,6 +1004,8 @@ describe('sessions: routes', () => {
     const done = (await startSession(ctx, alice.token)).json.session.id as string;
     const store = ctx.app.get<JobStore>(JOB_STORE);
     await transitionSession(store, done, ['starting'], 'failed', { reason: 'stopped', error: 'setup failed' });
+    // The worker ran the teardown and removed the folder.
+    await store.redis.hset(store.k(`session:${done}`), 'cleanedAt', String(Date.now()));
     const cleanup = ctx.app.get(CleanupService);
     await cleanup.runOnce(Date.now() + 365 * 24 * 60 * 60 * 1000);
     expect(await getSession(store, done)).toBeNull();

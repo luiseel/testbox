@@ -61,7 +61,7 @@ testbox session stop <session-id> --json                 # always stop it when y
 
 - The profile needs `setup` (or `command`); `setup` runs once at the start. A failed setup exits 1.
 - Execs run one at a time, in order. Files that the commands make stay between execs.
-- `--sync` makes the folder equal to your checkout, except the paths in `ignore`: a file that a command made outside `ignore` is deleted. Put build output in `ignore`.
+- `--sync` makes the folder equal to your checkout, except the paths in `ignore`: a file that a command made outside `ignore` is deleted. Put build output in `ignore`. Do not change the links or `ignore` during a session: `--sync` then exits 2; start a new session.
 - A command can append `KEY=value` lines to `$TESTBOX_SESSION_ENV`; later execs and the teardown get them (for example the id of a device that `setup` made).
 - The session ends after `idleTimeout` (default 10 min) with no exec, at `maxLife` (default 2 h), or on `session stop`. Then exec exits 22: start a new session, do not change the code.
 - A session holds a worker slot. With one slot, it blocks every `verify` on that worker. Stop it as soon as you are done.

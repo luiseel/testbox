@@ -1,5 +1,6 @@
 import { randomBytes, createHash } from 'crypto';
 import type { Redis } from 'ioredis';
+import { SESSION_JOB_ERRORS } from './exit-codes';
 import { isTerminal, type JobState } from './states';
 import type {
   AuditEntry,
@@ -395,10 +396,16 @@ export class JobStore {
         job.leaseExpiresAt !== null &&
         job.leaseExpiresAt <= now
       ) {
-        const result = await this.transition(job.id, ['assigned', 'running'], 'timed_out', {
-          endedAt: now,
-          error: 'lease_expired',
-        });
+        // A job of a session lost its worker, so its session ends too: exit 22, not a timeout of the command.
+        const result = job.sessionId
+          ? await this.transition(job.id, ['assigned', 'running'], 'cancelled', {
+              endedAt: now,
+              error: SESSION_JOB_ERRORS.expired,
+            })
+          : await this.transition(job.id, ['assigned', 'running'], 'timed_out', {
+              endedAt: now,
+              error: 'lease_expired',
+            });
         if (result.ok) expired.push(job.id);
       }
     }

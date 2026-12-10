@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { DEFAULT_IGNORE } from '@testbox/shared';
 import { writeWorkspaceState } from '../src/config-store';
 import { runCli } from '../src/main';
 import type { CommandResult, RemoteRunner } from '../src/remote';
@@ -41,6 +42,8 @@ interface Fake {
   /** The /events stream of these job ids stays open until the CLI aborts it. */
   hang: Set<string>;
   onHang: () => void;
+  /** The worker applies the snapshot of an exec --sync (false: the sync failed on the worker). */
+  applySync: boolean;
 }
 
 function newFake(): Fake {
@@ -61,6 +64,7 @@ function newFake(): Fake {
       reason: null,
       error: null,
       stopRequested: false,
+      ignore: { main: [...DEFAULT_IGNORE], links: [] },
     },
     sessionQueue: [],
     background: [],
@@ -81,6 +85,7 @@ function newFake(): Fake {
     artifacts: {},
     hang: new Set(),
     onHang: () => undefined,
+    applySync: true,
   };
 }
 
@@ -114,6 +119,9 @@ function fakeFetch(fake: Fake): typeof fetch {
       const action = sessionRoute[4];
       if (action === 'exec') {
         if (fake.exec.status !== 201) return json({ error: fake.exec.error }, fake.exec.status);
+        // As a worker that applied it: the session now has the snapshot of the exec.
+        const sent = (fake.bodies[route] as { snapshotId?: string }).snapshotId;
+        if (sent && fake.applySync) fake.session = { ...fake.session, snapshotId: sent };
         return json({ job: fake.exec.job }, 201);
       }
       if (action === 'stop') {
@@ -461,6 +469,68 @@ describe('exec', () => {
       snapshotId: expect.stringMatching(/^snap_/),
     });
     expect(summary()).toMatchObject({ synced: true, exit: 0 });
+  });
+
+  it('reports synced false when the worker did not apply the snapshot', async () => {
+    await sameWorkspace();
+    fake.applySync = false;
+    fake.jobs.job_exec = { ...fake.jobs.job_exec!, state: 'failed', error: 'sync_failed: snapshot digest mismatch' };
+    expect(await cli(['exec', 'sess_1', '--sync', '--json', '--', 'make'])).toBe(10);
+    expect(summary()).toMatchObject({ synced: false, exit: 10 });
+  });
+
+  it.each([
+    [
+      'a link that the session does not have',
+      'project: demo\nprofiles:\n  drive:\n    setup: x\n    links: [api]\n',
+      'the links changed',
+    ],
+    [
+      'another ignore list',
+      'project: demo\nignore: [results]\nprofiles:\n  drive:\n    setup: x\n',
+      'the ignore list of demo changed',
+    ],
+  ])('exits 2 for --sync with %s, before any sync', async (_what, yml, message) => {
+    await sameWorkspace();
+    await writeFile(path.join(project, 'testbox.yml'), yml);
+    if (yml.includes('links')) {
+      const api = path.join(path.dirname(project), `${path.basename(project)}-api`);
+      await mkdir(api, { recursive: true });
+      await writeFile(path.join(api, 'testbox.yml'), 'project: api\n');
+      await writeFile(path.join(project, 'testbox.yml'), yml);
+      expect(await cli(['exec', 'sess_1', '--sync', '--link', `api=${api}`, '--json', '--', 'make'])).toBe(2);
+      await rm(api, { recursive: true, force: true });
+    } else {
+      expect(await cli(['exec', 'sess_1', '--sync', '--json', '--', 'make'])).toBe(2);
+    }
+    expect(summary().error).toContain(message);
+    expect(calls.some((call) => call.includes('snapshot-cli'))).toBe(false);
+    expect(fake.seen).not.toContain('POST /v1/sessions/sess_1/exec');
+  });
+
+  it('keeps a SIGTERM that arrives during exec --sync: the exec is queued, then the CLI detaches', async () => {
+    await sameWorkspace();
+    const remote = recordingRemote(calls);
+    const code = await runCli(['exec', 'sess_1', '--sync', '--json', '--', 'make'], {
+      homeDir: home,
+      cwd: project,
+      stdout: { write: (chunk: string) => stdout.push(chunk) },
+      stderr: { write: (chunk: string) => stderr.push(chunk) },
+      remote: {
+        async run(file, args) {
+          if (String(args.at(-1)).includes('snapshot-cli')) signals.emit('SIGTERM');
+          return remote.run(file, args);
+        },
+      },
+      isTTY: false,
+      signals,
+      prompt: async () => 'c',
+      fetchImpl: fakeFetch(fake),
+    });
+    expect(code).toBe(0);
+    expect(fake.seen).toContain('POST /v1/sessions/sess_1/exec');
+    expect(summary()).toMatchObject({ sessionId: 'sess_1', jobId: 'job_exec', state: 'detached', exit: 0 });
+    expect(signals.listenerCount('SIGTERM')).toBe(0);
   });
 
   it('exits 2 for --sync in a checkout that is not the workspace of the session, before any sync', async () => {

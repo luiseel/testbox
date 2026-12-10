@@ -12,17 +12,20 @@ export function reservedSessionKey(key: string): boolean {
 
 /**
  * Parse the `KEY=value` lines that the commands of a session wrote to `$TESTBOX_SESSION_ENV`.
- * A later line wins. `dropped` has the key (never the value) of each line that is not used.
+ * A later line wins. `dropped` names each line that is not used: the key of a reserved key, and
+ * `line N` for a line that is not `KEY=value`. It never has a value.
  */
 export function parseSessionEnv(text: string): { env: Record<string, string>; dropped: string[] } {
   const env: Record<string, string> = {};
   const dropped: string[] = [];
-  for (const line of text.split('\n')) {
+  const lines = text.split('\n');
+  for (const [index, line] of lines.entries()) {
     if (line.trim() === '' || line.trimStart().startsWith('#')) continue;
     const at = line.indexOf('=');
-    const key = at > 0 ? line.slice(0, at) : line;
+    const key = at > 0 ? line.slice(0, at) : '';
+    // A line that is not KEY=value can be a value alone (a secret): name its line number, never its text.
     if (at <= 0 || !KEY.test(key)) {
-      dropped.push(key.slice(0, 80));
+      dropped.push(`line ${index + 1}`);
       continue;
     }
     if (reservedSessionKey(key)) {

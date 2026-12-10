@@ -64,7 +64,15 @@ async function exists(file: string): Promise<boolean> {
   }
 }
 
-class SyncFailure extends Error {}
+/** A sync that failed. `treeChanged`: the tree was already changed, so the session cannot go on. */
+class SyncFailure extends Error {
+  constructor(
+    message: string,
+    readonly treeChanged = false,
+  ) {
+    super(message);
+  }
+}
 
 /**
  * The sessions of one worker. For each live session of this worker: take it (`claimedAt`), hold one slot,
@@ -159,7 +167,8 @@ export class SessionRunner {
     for (const session of sessions) {
       if (session.workerId !== workerId || session.claimedAt === null || session.cleanedAt !== null) continue;
       for (const job of await listSessionJobs(store, session.id)) {
-        if (isTerminal(job.state)) continue;
+        // Also for a job that the API already ended: its process can still run, and the teardown must not
+        // overlap it. The ownership check keeps a reused process id safe.
         if (job.pgid && (await processStillOwnsJob(job.pgid, job.id))) {
           try {
             killProcessGroup(job.pgid, 'SIGKILL');
@@ -167,6 +176,7 @@ export class SessionRunner {
             // already gone
           }
         }
+        if (isTerminal(job.state)) continue;
         if (job.state === 'queued') {
           await store.transition(job.id, ['queued'], 'cancelled', {
             endedAt: Date.now(),
@@ -333,7 +343,7 @@ class SessionRun {
     } else if (session.idleExpiresAt === null) {
       await updateSession(store, session.id, { idleExpiresAt: now + session.idleMs });
     } else if (now >= session.idleExpiresAt) {
-      return void this.end({ state: 'expired', reason: 'expired', error: 'idle' });
+      return void this.expireIfIdle();
     }
 
     for (const job of queued) {
@@ -346,6 +356,30 @@ class SessionRun {
         this.launch(next, 'exec');
       }
     }
+  }
+
+  /**
+   * End the session for idle time, under the lock that the API takes to accept an exec: an exec that
+   * came after the last look keeps the session alive. The session is `stopping` before the lock is
+   * released, so the API refuses any exec after it.
+   */
+  private async expireIfIdle(): Promise<void> {
+    const store = this.daemon.store;
+    const id = this.session.id;
+    const idle = await store.withLock(sessionLockName(id), async () => {
+      const session = await getSession(store, id);
+      if (!session || session.idleExpiresAt === null || Date.now() < session.idleExpiresAt) return false;
+      const busy = (await listSessionJobs(store, id)).some(
+        (job) =>
+          !job.sessionBackground &&
+          job.id !== session.setupJobId &&
+          job.id !== session.teardownJobId &&
+          !isTerminal(job.state),
+      );
+      if (busy) return false;
+      return (await transitionSession(store, id, ['ready'], 'stopping')).ok;
+    });
+    if (idle) await this.end({ state: 'expired', reason: 'expired', error: 'idle' });
   }
 
   private launch(job: JobRecord, kind: 'exec' | 'background'): void {
@@ -403,8 +437,10 @@ class SessionRun {
         leaseExpiresAt: Date.now() + daemon.leaseMs,
       });
       if (!running.ok) return (await store.getJob(job.id))?.state ?? null;
-      if (kind === 'setup') await this.prepareTree(job);
-      if (kind === 'exec' && job.sessionSync) await this.sync(job);
+      if (kind === 'setup') await this.prepareTree(job, abort.signal);
+      if (kind === 'exec' && job.sessionSync) await this.sync(job, abort.signal);
+      // Stopped during the preparation: do not start the command.
+      if (abort.signal.aborted) return await this.endAborted(job, abort.signal.reason);
       const env = await this.commandEnv(job);
       const result = await runCommand({
         cwd: (await exists(this.cwd)) ? this.cwd : this.dir,
@@ -421,7 +457,7 @@ class SessionRun {
         onLog: (event) => log.write(event.stream, event.text),
       });
       await log.flush();
-      if (job.artifactGlobs.length > 0) await store.setSkipped(job.id, await this.pull(job));
+      if (job.artifactGlobs.length > 0) await store.setSkipped(job.id, await this.pull(job, abort.signal));
       const latest = await store.getJob(job.id);
       if (!latest || isTerminal(latest.state)) return latest?.state ?? null;
       const next = this.endedBySession(abort.signal.reason) ?? nextState(result, latest.cancelRequested);
@@ -433,15 +469,33 @@ class SessionRun {
       return next.state;
     } catch (err) {
       await log.flush();
+      if (abort.signal.aborted) return await this.endAborted(job, abort.signal.reason);
       const message = err instanceof Error ? err.message : 'job failed';
       const error = err instanceof SyncFailure ? `${SYNC_FAILED}: ${message}` : message;
       await daemon.noteLog(job.id, 'stderr', error).catch(() => undefined);
       await store.transition(job.id, ['assigned', 'running'], 'failed', { endedAt: Date.now(), error });
+      // The tree changed but its dependencies did not install: a later exec would run on a broken tree.
+      if (err instanceof SyncFailure && err.treeChanged) {
+        void this.end({ state: 'failed', reason: 'stopped', error: 'sync failed' });
+      }
       return 'failed';
     } finally {
       clearInterval(renew);
       daemon.aborts.delete(job.id);
     }
+  }
+
+  /** End a job that was stopped before its command ran (during the preparation or the sync). */
+  private async endAborted(job: JobRecord, reason: unknown): Promise<JobState | null> {
+    const store = this.daemon.store;
+    const next =
+      this.endedBySession(reason) ??
+      nextState({ exitCode: null, timedOut: reason !== 'cancel', cancelled: reason === 'cancel' }, false);
+    const ended = await store.transition(job.id, ['assigned', 'running'], next.state, {
+      endedAt: Date.now(),
+      error: next.error,
+    });
+    return ended.ok ? next.state : ((await store.getJob(job.id))?.state ?? null);
   }
 
   /**
@@ -473,7 +527,7 @@ class SessionRun {
   }
 
   /** The setup job moves the snapshot into the session folder, then installs tools and dependencies. */
-  private async prepareTree(job: JobRecord): Promise<void> {
+  private async prepareTree(job: JobRecord, signal: AbortSignal): Promise<void> {
     const dataDir = this.daemon.opts.dataDir;
     const snapshot = resolveInside(dataDir, job.snapshotRelPath);
     if ((await directoryDigest(snapshot)) !== job.snapshotDigest) throw new Error('snapshot digest mismatch');
@@ -484,11 +538,11 @@ class SessionRun {
     await mkdir(path.dirname(this.envFile), { recursive: true, mode: 0o700 });
     await chmod(path.dirname(this.envFile), 0o700);
     await writeFile(this.envFile, '', { mode: 0o600 });
-    await this.install(job);
+    await this.install(job, signal);
   }
 
-  private async install(job: JobRecord): Promise<void> {
-    const { mise } = await this.daemon.prepareTree(job, this.cwd);
+  private async install(job: JobRecord, signal: AbortSignal): Promise<void> {
+    const { mise } = await this.daemon.prepareTree(job, this.cwd, signal);
     this.mise = mise;
     this.modules = await exists(path.join(this.cwd, 'node_modules'));
     this.fingerprint = fingerprintDigest(await fingerprintFromDirectory(this.cwd, await probeRuntime()));
@@ -500,7 +554,7 @@ class SessionRun {
    * ignored paths (build output, caches) stay. Installed `node_modules` always stay. Dependencies install
    * again only when the lockfiles or the runtime changed.
    */
-  private async sync(job: JobRecord): Promise<void> {
+  private async sync(job: JobRecord, signal: AbortSignal): Promise<void> {
     const dataDir = this.daemon.opts.dataDir;
     let snapshot: string;
     try {
@@ -519,6 +573,7 @@ class SessionRun {
           })),
         ]
       : [{ from: snapshot, to: this.tree, ignore: this.session.ignore.main }];
+    // From here the tree changes: a failure leaves it unusable, and the session ends (see runJob).
     try {
       for (const tree of trees) {
         const excludes = new Set(tree.ignore);
@@ -535,20 +590,27 @@ class SessionRun {
         await execFileAsync('rsync', args);
       }
     } catch (err) {
-      throw new SyncFailure(err instanceof Error ? err.message.split('\n')[0]! : String(err));
+      throw new SyncFailure(err instanceof Error ? err.message.split('\n')[0]! : String(err), true);
     }
     await rm(snapshot, { recursive: true, force: true });
     await rm(retentionFile(dataDir, 'snapshots', job.snapshotId), { force: true });
-    await updateSession(this.daemon.store, this.session.id, { snapshotId: job.snapshotId, syncedAt: Date.now() });
     const digest = fingerprintDigest(await fingerprintFromDirectory(this.cwd, await probeRuntime()));
     if (digest !== this.fingerprint) {
       await this.daemon.noteLog(job.id, 'stderr', 'the lockfiles changed: installing dependencies again');
-      await this.install(job);
+      try {
+        await this.install(job, signal);
+      } catch (err) {
+        if (signal.aborted) throw err;
+        const message = err instanceof Error ? err.message : String(err);
+        throw new SyncFailure(`dependency install failed: ${message}`, true);
+      }
     }
+    // Only a tree that is complete (files and dependencies) is the snapshot of the session.
+    await updateSession(this.daemon.store, this.session.id, { snapshotId: job.snapshotId, syncedAt: Date.now() });
   }
 
   /** Upload the files of `--pull`. A file that does not reach the API is in `skipped`; the command result stays. */
-  private async pull(job: JobRecord): Promise<SkippedFile[]> {
+  private async pull(job: JobRecord, signal: AbortSignal): Promise<SkippedFile[]> {
     const { apiUrl, workerToken } = this.daemon.opts;
     const { files, skipped } = await collectArtifacts(this.cwd, job.artifactGlobs, ARTIFACT_MAX_BYTES);
     const all = [...skipped];
@@ -561,6 +623,7 @@ class SessionRun {
         jobId: job.id,
         files,
         continueOnError: true,
+        signal,
       });
       all.push(...failed.map((file) => ({ path: file, reason: 'upload_failed' as const })));
     }
@@ -602,7 +665,13 @@ class SessionRun {
     if (this.dead) return;
     const session = (await getSession(store, id)) ?? this.session;
     if (session.teardown && (await exists(this.tree))) await this.teardown(session);
-    await rm(this.dir, { recursive: true, force: true });
+    try {
+      await rm(this.dir, { recursive: true, force: true });
+    } catch (err) {
+      // Still end the session and free the slot. The next start of the worker removes the folder
+      // (no live session owns it), without a second teardown.
+      process.stderr.write(`session ${this.session.id}: cannot remove ${this.dir}: ${String(err)}\n`);
+    }
     if (!isFinalSession(session.state)) {
       await transitionSession(store, id, ['stopping', 'starting', 'ready'], ending.state, {
         reason: ending.reason,
@@ -640,8 +709,9 @@ class SessionRun {
       sessionBackground: null,
       source: null,
     };
-    await store.createJob(job);
+    // Name the teardown first: a sweep that ends the queued jobs of the session skips it.
     await setTeardownJob(store, session.id, job.id);
+    await store.createJob(job);
     this.session = { ...session, teardownJobId: job.id };
     // After a restart the setup ran in an earlier process: find out again if the commands run under mise.
     if (!this.prepared) {

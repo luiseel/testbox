@@ -146,11 +146,12 @@ export class SessionApp extends TestboxApp {
       const timeoutMs = flags.timeout ? this.timeoutMs({ timeout: flags.timeout }) : undefined;
       const user = (await this.requireUser(false)) as UserConfig;
       const api = this.api(user);
-      const snapshotId = flags.sync ? await this.syncForExec(api, user, sessionId, flags, output) : undefined;
-
+      // From here a SIGTERM (a tool's time limit) is kept: the sync and the submit finish, then the CLI detaches.
       const watch = watchDetach(this.io.signals);
       let job: JobPayload;
+      let snapshotId: string | undefined;
       try {
+        snapshotId = flags.sync ? await this.syncForExec(api, user, sessionId, flags, output) : undefined;
         ({ job } = await api.execSession(sessionId, {
           command,
           timeoutMs,
@@ -164,8 +165,11 @@ export class SessionApp extends TestboxApp {
       }
       output.event({ type: 'status', state: job.state, jobId: job.id, sessionId });
       if (flags.background) {
-        watch.dispose();
-        return await this.backgroundStarted(api, sessionId, job, flags.name!, output);
+        try {
+          return await this.backgroundStarted(api, sessionId, job, flags.name!, output, watch);
+        } finally {
+          watch.dispose();
+        }
       }
       const configDir = await this.configDirOrNull();
       const log = configDir ? this.logFile(configDir, job.id) : null;
@@ -195,7 +199,8 @@ export class SessionApp extends TestboxApp {
         exit,
         ...(reason ? { reason } : {}),
         waitedMs: waited(final),
-        synced: snapshotId !== undefined,
+        // Applied by the worker, not only sent: a sync that failed on the worker (exit 10) is not synced.
+        synced: snapshotId !== undefined && view?.session.snapshotId === snapshotId,
         snapshot: view?.session.snapshotId ?? null,
         syncedAt: view?.session.syncedAt ?? null,
         files,
@@ -314,6 +319,7 @@ export class SessionApp extends TestboxApp {
     }
     const profile = profileOrThrow(loaded, view.session.profile);
     const links = await this.linksOf(loaded, view.session.profile, flags.link);
+    assertSameLayout(view, loaded, links);
     if (!view.worker.sshHost)
       throw new RemoteUnavailable(`worker ${view.worker.id} has no SSH host; run testbox doctor`);
     const worker = { id: view.worker.id, sshHost: view.worker.sshHost };
@@ -338,10 +344,12 @@ export class SessionApp extends TestboxApp {
     job: JobPayload,
     name: string,
     output: Output,
+    watch: { requested: () => boolean },
   ): Promise<number> {
     const deadline = Date.now() + BACKGROUND_WAIT_MS;
     let current = job;
-    while (current.state !== 'running' && !isTerminal(current.state) && Date.now() < deadline) {
+    // A SIGTERM stops the wait, not the process: the summary below says it runs in the background.
+    while (current.state !== 'running' && !isTerminal(current.state) && Date.now() < deadline && !watch.requested()) {
       await delay(200);
       current = (await api.getJob(job.id)).job;
     }
@@ -417,6 +425,37 @@ export class SessionApp extends TestboxApp {
     }
     return this.fail(output, err);
   }
+}
+
+/**
+ * `exec --sync` sends the trees and the ignore lists of now; the worker applies them with the layout and
+ * the ignore lists of the session start. When they differ, `rsync --delete` would remove files that the
+ * session made, or put the main tree in the wrong folder. Refuse the call instead (exit 2).
+ */
+function assertSameLayout(view: SessionView, loaded: LoadedConfig, links: LinkedCheckout[]): void {
+  const stored = view.session.ignore;
+  const before = stored.links.map((link) => link.name).sort();
+  const now = links.map((link) => link.name).sort();
+  if (before.join('\0') !== now.join('\0')) {
+    throw new UsageError(
+      `the links changed since session ${view.session.id} started (then: ${before.join(', ') || 'none'}; now: ${now.join(', ') || 'none'}): start a new session`,
+    );
+  }
+  const changed: string[] = [];
+  if (!sameList(stored.main, loaded.config.ignore)) changed.push(loaded.config.project);
+  for (const link of links) {
+    const then = stored.links.find((entry) => entry.name === link.name)?.ignore ?? [];
+    if (!sameList(then, link.loaded.config.ignore)) changed.push(link.name);
+  }
+  if (changed.length > 0) {
+    throw new UsageError(
+      `the ignore list of ${changed.join(', ')} changed since session ${view.session.id} started: restore it, or start a new session`,
+    );
+  }
+}
+
+function sameList(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((value, index) => value === b[index]);
 }
 
 function sessionFields(view: SessionView): Summary {

@@ -44,6 +44,9 @@ export class CleanupService implements OnModuleInit, OnModuleDestroy {
     }
     for (const session of await listAllSessions(this.store)) {
       if (!isFinalSession(session.state) || session.retentionUntil > now) continue;
+      // Not cleaned yet: the worker runs the teardown when it starts again, and needs this record for it.
+      // A worker that is gone for good (no record) never comes back, so its sessions go.
+      if (session.cleanedAt === null && (await this.store.getWorker(session.workerId))) continue;
       await deleteSessionData(this.store, session.id);
       removed.removed.push(`redis/${session.id}`);
     }

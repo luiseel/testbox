@@ -75,6 +75,27 @@ redis.call('HSET', key, 'leaseExpiresAt', ARGV[2])
 return {'ok', state}
 `;
 
+/**
+ * Expire a session whose lease ended, in one step: the lease is read again here, so a renewal that
+ * came after the sweep read the session wins.
+ */
+const SESSION_EXPIRE_LUA = `
+local key = KEYS[1]
+local state = redis.call('HGET', key, 'state')
+if not state then
+  return {'missing', ''}
+end
+if ${FINAL} then
+  return {'final', state}
+end
+local lease = tonumber(redis.call('HGET', key, 'leaseExpiresAt') or '0')
+if lease > tonumber(ARGV[1]) then
+  return {'alive', state}
+end
+redis.call('HSET', key, 'state', 'expired', 'reason', 'expired', 'error', 'worker lost', 'endedAt', ARGV[1])
+return {'ok', 'expired'}
+`;
+
 type Patch = Partial<Record<keyof SessionRecord, string | number | boolean | null | SessionIgnore>>;
 
 function nullableNum(value: string | undefined): number | null {
@@ -270,7 +291,10 @@ export async function backgroundNames(store: JobStore, sessionId: string): Promi
 /** End the queued jobs of a session with `error`. Returns their ids. */
 export async function cancelQueuedSessionJobs(store: JobStore, sessionId: string, error: string): Promise<string[]> {
   const cancelled: string[] = [];
+  // The teardown is queued for a moment before the worker takes it: it must run, also after an end.
+  const teardownJobId = (await getSession(store, sessionId))?.teardownJobId ?? null;
   for (const job of await nextSessionJobs(store, sessionId)) {
+    if (job.id === teardownJobId) continue;
     const result = await store.transition(job.id, ['queued'], 'cancelled', { endedAt: Date.now(), error });
     if (result.ok) cancelled.push(job.id);
   }
@@ -288,13 +312,9 @@ export async function expireSessionLeases(store: JobStore, now: number): Promise
     if (session.leaseExpiresAt > now) continue;
     // Under the session lock, as an exec is created: no exec can be queued between the end and the cancel.
     const ended = await store.withLock(sessionLockName(session.id), async () => {
-      const result = await transitionSession(store, session.id, ['starting', 'ready', 'stopping'], 'expired', {
-        reason: 'expired',
-        error: 'worker lost',
-        endedAt: now,
-      });
-      if (result.ok) await cancelQueuedSessionJobs(store, session.id, SESSION_JOB_ERRORS.expired);
-      return result.ok;
+      if (!(await expireIfLeaseEnded(store, session.id, now))) return false;
+      await cancelQueuedSessionJobs(store, session.id, SESSION_JOB_ERRORS.expired);
+      return true;
     });
     if (ended) expired.push(session.id);
   }
@@ -305,6 +325,22 @@ export async function expireSessionLeases(store: JobStore, now: number): Promise
     await cancelQueuedSessionJobs(store, session.id, SESSION_JOB_ERRORS[sessionGoneReason(session)]);
   }
   return expired;
+}
+
+/**
+ * Set `expired` (worker lost) when the lease of the session ended at `now`. The lease is read in the
+ * same Redis step as the change, so a renewal that came after an earlier read keeps the session.
+ */
+export async function expireIfLeaseEnded(store: JobStore, id: string, now: number): Promise<boolean> {
+  const result = (await store.redis.eval(SESSION_EXPIRE_LUA, 1, sessionKey(store, id), String(now))) as [
+    string,
+    string,
+  ];
+  if (result[0] !== 'ok') return false;
+  await store.redis.srem(store.k('sessions:live'), id);
+  const session = await getSession(store, id);
+  if (session) await publishSession(store, session);
+  return true;
 }
 
 /** How long after its end the lease sweep still looks for queued jobs of a session. */
