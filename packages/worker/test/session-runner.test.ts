@@ -1,6 +1,7 @@
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'fs/promises';
 import os from 'os';
 import path from 'path';
+import IORedis from 'ioredis';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   createId,
@@ -9,6 +10,7 @@ import {
   expireSessionLeases,
   getSession,
   isTerminal,
+  JobStore,
   publishSession,
   queueKeyFor,
   type JobRecord,
@@ -218,8 +220,30 @@ describe('session runner', () => {
     expect(reaped.state).toBe('expired');
     expect(await exists(path.join(first.outside, 'teardown.marker'))).toBe(true);
     await waitFor(async () => !alive(pgid));
+    // Exit 22 for a caller that follows it, not a timeout.
+    expect(await waitTerminal(second, server.id)).toMatchObject({ state: 'cancelled', error: 'session_expired' });
     expect(await exists(sessionDir(first.dataDir, session.id))).toBe(false);
     expect((await waitSession(second, fresh.id, (s) => s.state === 'ready')).claimedAt).not.toBeNull();
+  });
+
+  it('ends the running jobs of a session as session_expired when the worker process stops', async () => {
+    const ctx = await boot();
+    const session = await startSession(ctx);
+    await ctx.daemon.startProcessing();
+    await waitSession(ctx, session.id, (s) => s.state === 'ready');
+    const server = await exec(ctx, session, 'sleep 30', { background: 'server' });
+    const long = await exec(ctx, session, 'sleep 30');
+    await waitFor(async () => (await ctx.daemon.store.getJob(long.id))?.state === 'running');
+    await waitFor(async () => (await ctx.daemon.store.getJob(server.id))?.state === 'running');
+    await ctx.daemon.stop();
+    const store = new JobStore(new IORedis(redisUrl, { maxRetriesPerRequest: null }), ctx.prefix);
+    try {
+      for (const id of [long.id, server.id]) {
+        expect(await store.getJob(id)).toMatchObject({ state: 'cancelled', error: 'session_expired' });
+      }
+    } finally {
+      await store.redis.quit();
+    }
   });
 
   it('applies a synced snapshot: changes and deletes files, keeps ignored paths and installed modules', async () => {

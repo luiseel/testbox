@@ -59,6 +59,7 @@ export class Daemon {
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private processing = false;
   private stopping = false;
+  private stopPromise: Promise<void> | null = null;
   private pumpPromise: Promise<void> | null = null;
   private wake: (() => void) | null = null;
   private inflight = 0;
@@ -176,7 +177,13 @@ export class Daemon {
     await this.runAssigned(jobId);
   }
 
-  async stop(): Promise<void> {
+  /** Stop the daemon. A second call waits for the first: the Redis clients close once. */
+  stop(): Promise<void> {
+    this.stopPromise ??= this.shutdown();
+    return this.stopPromise;
+  }
+
+  private async shutdown(): Promise<void> {
     this.stopping = true;
     this.processing = false;
     this.wake?.();

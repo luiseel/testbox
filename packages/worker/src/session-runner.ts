@@ -173,9 +173,10 @@ export class SessionRunner {
             error: SESSION_JOB_ERRORS.expired,
           });
         } else {
-          await store.transition(job.id, ['assigned', 'running'], 'timed_out', {
+          // The worker process stopped while it ran: the session ends, so the job ends with it (exit 22).
+          await store.transition(job.id, ['assigned', 'running'], 'cancelled', {
             endedAt: Date.now(),
-            error: 'lease_expired',
+            error: SESSION_JOB_ERRORS.expired,
           });
         }
       }
@@ -423,10 +424,7 @@ class SessionRun {
       if (job.artifactGlobs.length > 0) await store.setSkipped(job.id, await this.pull(job));
       const latest = await store.getJob(job.id);
       if (!latest || isTerminal(latest.state)) return latest?.state ?? null;
-      const next =
-        abort.signal.reason === 'session' && this.ending
-          ? { state: 'cancelled' as const, error: SESSION_JOB_ERRORS[this.ending.reason] }
-          : nextState(result, latest.cancelRequested);
+      const next = this.endedBySession(abort.signal.reason) ?? nextState(result, latest.cancelRequested);
       await store.transition(job.id, ['running'], next.state, {
         endedAt: Date.now(),
         exitCode: result.exitCode,
@@ -444,6 +442,18 @@ class SessionRun {
       clearInterval(renew);
       daemon.aborts.delete(job.id);
     }
+  }
+
+  /**
+   * The end of a job that its session stopped: on a session end, with the reason of the end; on a stop
+   * of the worker process, as expired (the session ends when the worker starts again). Not a timeout.
+   */
+  private endedBySession(abortReason: unknown): { state: 'cancelled'; error: string } | null {
+    if (abortReason === 'session' && this.ending) {
+      return { state: 'cancelled', error: SESSION_JOB_ERRORS[this.ending.reason] };
+    }
+    if (abortReason === 'shutdown') return { state: 'cancelled', error: SESSION_JOB_ERRORS.expired };
+    return null;
   }
 
   /** The env of a session command: the job env, the session id and env file path, then the env file. */
