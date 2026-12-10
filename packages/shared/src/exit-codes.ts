@@ -10,6 +10,7 @@ export const ExitCode = {
   Cancelled: 13,
   Auth: 20,
   ApiUnreachable: 21,
+  SessionGone: 22,
 } as const;
 
 export type ExitCodeValue = (typeof ExitCode)[keyof typeof ExitCode];
@@ -32,11 +33,36 @@ export function exitCodeForJob(state: JobState): number {
 
 export function exitCodeForApiError(code: string, status?: number): number {
   if (code === 'AUTH' || status === 401 || status === 403) return ExitCode.Auth;
+  if (code === 'SESSION_GONE') return ExitCode.SessionGone;
   if (code === 'NO_WORKER' || status === 503) return ExitCode.NoWorker;
   if (code === 'SYNC') return ExitCode.SyncError;
   if (code === 'TIMEOUT') return ExitCode.Timeout;
   if (code === 'CANCELLED') return ExitCode.Cancelled;
   return ExitCode.JobFailed;
+}
+
+/** The errors a session job ends with when its session stops or expires before or while it runs. */
+export const SESSION_JOB_ERRORS = { stopped: 'session_stopped', expired: 'session_expired' } as const;
+
+/** The prefix of the error of an exec whose snapshot could not be applied to the session tree. */
+export const SYNC_FAILED = 'sync_failed';
+
+/**
+ * The CLI exit code for a job of a session, and the session reason when the session is gone.
+ * Like {@link exitCodeForJob}, except: a job that the session ended exits 22, and a failed sync exits 10.
+ */
+export function exitCodeForSessionJob(
+  state: JobState,
+  error: string | null,
+): { exit: number; reason?: 'stopped' | 'expired' } {
+  if (state === 'cancelled' && error === SESSION_JOB_ERRORS.stopped) {
+    return { exit: ExitCode.SessionGone, reason: 'stopped' };
+  }
+  if (state === 'cancelled' && error === SESSION_JOB_ERRORS.expired) {
+    return { exit: ExitCode.SessionGone, reason: 'expired' };
+  }
+  if (state === 'failed' && error?.startsWith(SYNC_FAILED)) return { exit: ExitCode.SyncError };
+  return { exit: exitCodeForJob(state) };
 }
 
 /**
@@ -63,6 +89,8 @@ export function hintForExitCode(code: number): string | undefined {
       return 'not logged in or bad token: ask an admin for a new testbox setup line';
     case ExitCode.ApiUnreachable:
       return 'cannot reach the API: run testbox doctor; its fix line says whether it is the VPN or the control plane';
+    case ExitCode.SessionGone:
+      return 'the session is gone: start a new one with testbox session start';
     default:
       return undefined;
   }

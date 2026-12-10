@@ -45,6 +45,28 @@ testbox run "<command>" --json --quiet    # any command, same flow
 - Artifacts: `testbox artifacts <job-id>` downloads them into `./.testbox/<job-id>/`.
 - `testbox cancel <job-id>` stops a job.
 
+## Sessions: many commands in one place
+
+Use a session when one command is not enough: a loop of build, run, look, and change (drive a simulator, call a server, debug a test). Use `verify` for a check that one command does.
+
+```sh
+testbox session start --profile <name> --json            # summary: sessionId
+testbox exec <session-id> --json -- "<command>"          # runs in the session folder; files stay
+testbox exec <session-id> --sync --json -- "<command>"   # send your local changes first
+testbox exec <session-id> --pull 'out/*.png' --json -- "<command>"   # files land in .testbox/<session-id>/
+testbox exec <session-id> --background --name api --json -- "<server>"  # runs until the session ends
+testbox session logs <session-id> api                    # its log
+testbox session stop <session-id> --json                 # always stop it when you are done
+```
+
+- The profile needs `setup` (or `command`); `setup` runs once at the start. A failed setup exits 1.
+- Execs run one at a time, in order. Files that the commands make stay between execs.
+- `--sync` makes the folder equal to your checkout, except the paths in `ignore`: a file that a command made outside `ignore` is deleted. Put build output in `ignore`.
+- A command can append `KEY=value` lines to `$TESTBOX_SESSION_ENV`; later execs and the teardown get them (for example the id of a device that `setup` made).
+- The session ends after `idleTimeout` (default 10 min) with no exec, at `maxLife` (default 2 h), or on `session stop`. Then exec exits 22: start a new session, do not change the code.
+- A session holds a worker slot. With one slot, it blocks every `verify` on that worker. Stop it as soon as you are done.
+- Examples: debug one test with `exec --sync -- "<one test>"`, again and again. Start a server with `--background`, then `exec -- "curl localhost:$PORT"`. Make a device in `setup`, write its id to `$TESTBOX_SESSION_ENV`, use it in each exec, and delete it in `teardown`.
+
 ## Exit codes
 
 | Code | Meaning | What to do |
@@ -58,8 +80,9 @@ testbox run "<command>" --json --quiet    # any command, same flow
 | 13 | cancelled | someone cancelled it, or a newer submit replaced it |
 | 20 | auth | the token is wrong; the user must ask an admin for a new `testbox setup` line |
 | 21 | the API does not answer: no route to it, nothing listens, or it timed out | run `testbox doctor`; its fix line says whether it is the VPN or a stopped control plane |
+| 22 | the session is gone; `reason` is `not_found`, `expired`, or `stopped` | start a new session with `testbox session start`; do not change the code |
 
-Only exit 1 means the code is broken. For 10, 11, 12, 20, 21, do not change the code to "fix" it. Run `testbox doctor --json` (each check is a line, with a `fix`), report the problem and the fix it prints, and stop if the fix needs the user (SSH key, GUI login, Local Network permission, token).
+Only exit 1 means the code is broken. For 22, start a new session. For 10, 11, 12, 20, 21, do not change the code to "fix" it. Run `testbox doctor --json` (each check is a line, with a `fix`), report the problem and the fix it prints, and stop if the fix needs the user (SSH key, GUI login, Local Network permission, token).
 
 ## testbox.yml
 
@@ -78,7 +101,13 @@ profiles:
     command: xcodebuild test -scheme App -destination 'platform=iOS Simulator,name=iPhone 16'
     requires: [macos, xcode]
     links: [api]                # the sibling checkout ../api, uncommitted changes too
+  drive:                        # only for sessions: no command
+    requires: [macos, xcode]
+    setup: ./scripts/session-up.sh
+    teardown: ./scripts/session-down.sh
 ```
+
+A profile needs `command` (for `verify`), `setup` (for a session), or both. `verify` of a profile without `command` exits 2.
 
 Labels a worker finds itself: `macos` / `linux`, `arm64` / `x64`, `node`, `pnpm`, `mise`, `xcodegen`, `docker`, `browser`, `xcode`, `xcode-<version>`, `ios-simulator`, `worker:<id>`. Use labels; never name a host. Require only what the job needs: each extra label (for example `linux`) removes workers, and the jobs then wait for the remaining ones. Jobs go to the worker that ran this checkout last while it is free; otherwise to the least busy worker with the labels.
 

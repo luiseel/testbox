@@ -1,4 +1,5 @@
 export * from './states';
+export * from './session-states';
 export * from './exit-codes';
 export * from './errors';
 export * from './ids';
@@ -16,5 +17,6 @@ export * from './types';
 export * from './source';
 export * from './queue';
 export * from './job-store';
+export * from './session-store';
 export * from './schedule';
 export * from './worker-config';

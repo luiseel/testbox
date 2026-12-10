@@ -13,7 +13,7 @@ describe('worker capabilities', () => {
       tools: ['pnpm', 'docker'],
       extra: ['gpu', 'linux'],
     });
-    expect(labels).toEqual(['linux', 'x64', 'node', 'pnpm', 'docker', 'browser', 'gpu']);
+    expect(labels).toEqual(['linux', 'x64', 'node', 'sessions', 'pnpm', 'docker', 'browser', 'gpu']);
     expect(labels).not.toContain('xcode');
     expect(labels).not.toContain('ios-simulator');
     if (process.platform !== 'darwin') {
@@ -37,6 +37,7 @@ describe('worker capabilities', () => {
       'macos',
       'arm64',
       'node',
+      'sessions',
       'pnpm',
       'xcodegen',
       'xcode',

@@ -54,7 +54,7 @@ export interface CliIO {
   fetchImpl?: typeof fetch;
 }
 
-interface CommonFlags {
+export interface CommonFlags {
   json?: boolean;
   workspace?: string;
   timeout?: string;
@@ -85,7 +85,7 @@ export class UsageError extends Error {
   }
 }
 
-type LoadedConfig = { file: string; config: TestboxConfig };
+export type LoadedConfig = { file: string; config: TestboxConfig };
 
 /** What one submit needs: the checkout and its links, the user and API, and the job's command and settings. */
 interface Submission {
@@ -105,7 +105,7 @@ interface Submission {
  * The job log on disk, so a caller can read it again after the stream ended (or with --quiet).
  * A file that cannot be written never fails the job: `error` says why, and the lines are dropped.
  */
-class LogFile {
+export class LogFile {
   private stream: WriteStream | null = null;
   error: string | null = null;
 
@@ -151,11 +151,11 @@ class LogFile {
 
 export class TestboxApp {
   constructor(
-    private readonly io: CliIO,
-    private readonly json: boolean,
+    protected readonly io: CliIO,
+    protected readonly json: boolean,
   ) {}
 
-  private out(flags?: CommonFlags): Output {
+  protected out(flags?: CommonFlags): Output {
     return new Output(this.json, this.io.stdout, this.io.stderr, Boolean(flags?.quiet));
   }
 
@@ -197,7 +197,9 @@ export class TestboxApp {
       const loaded = await loadRepoConfig(this.io.cwd);
       const profiles = Object.entries(loaded.config.profiles).map(([name, profile]) => ({
         name,
-        command: profile.cmd,
+        command: profile.cmd ?? null,
+        setup: profile.setup ?? null,
+        teardown: profile.teardown ?? null,
         requires: profile.requires,
         artifacts: profile.artifacts,
         links: profile.links,
@@ -212,7 +214,8 @@ export class TestboxApp {
       for (const profile of profiles) {
         const requires = profile.requires.length ? ` [${profile.requires.join(', ')}]` : '';
         const links = profile.links.map((link) => ` +${link}`).join('');
-        this.io.stdout.write(`${profile.name}${requires}${links}: ${profile.command}\n`);
+        const what = profile.command ?? `(sessions only) setup: ${profile.setup}`;
+        this.io.stdout.write(`${profile.name}${requires}${links}: ${what}\n`);
       }
       return ExitCode.Pass;
     } catch (err) {
@@ -285,7 +288,7 @@ export class TestboxApp {
       output.summary({ jobId: state.id, state: 'started', exitCode: 0, exit: 0 });
       if (!this.json) {
         if (reused) output.info(`reused workspace ${state.id}`);
-        output.info(`session ${state.sessionName}`);
+        output.info(`sync ${state.sessionName}`);
       }
       return ExitCode.Pass;
     } catch (err) {
@@ -451,6 +454,14 @@ export class TestboxApp {
   async verify(profileName: string, flags: CommonFlags): Promise<number> {
     const profile = await this.findProfile(profileName, flags);
     if (typeof profile === 'number') return profile;
+    if (!profile.cmd) {
+      return this.fail(
+        this.out(flags),
+        new UsageError(
+          `profile ${profileName} has no cmd: it is for sessions; run testbox session start --profile ${profileName}`,
+        ),
+      );
+    }
     return this.execute(profile.cmd, profileName, profile, flags);
   }
 
@@ -599,7 +610,7 @@ export class TestboxApp {
   }
 
   /** The `source` event (or line): the main checkout and its links. */
-  private async printSource(output: Output, configDir: string, links: LinkedCheckout[]): Promise<JobSource> {
+  protected async printSource(output: Output, configDir: string, links: LinkedCheckout[]): Promise<JobSource> {
     const source = await collectSource(this.io.remote, configDir);
     if (links.length > 0) {
       source.links = [];
@@ -613,14 +624,43 @@ export class TestboxApp {
 
   /** Under the checkout locks: workspaces and sessions, the snapshot, and the job. */
   private async submit(input: Submission): Promise<{ job: { id: string; state: string } }> {
-    const { loaded, links, user, api, command, profileName, profile, flags, output, timeoutMs } = input;
+    const { api, command, profileName, profile, flags, timeoutMs } = input;
+    const snapped = await this.syncAndSnapshot(input);
+    return api.createJob({
+      workspaceId: snapped.state.id,
+      snapshotId: snapped.snapshotId,
+      command,
+      profile: profileName,
+      artifactGlobs: profile?.artifacts ?? [],
+      requires: profile?.requires ?? [],
+      priority: flags.priority ? Number(flags.priority) : 0,
+      timeoutMs,
+      targetWorkerId: snapped.worker?.id,
+      source: snapped.source,
+    });
+  }
+
+  /**
+   * Under the checkout locks: the workspaces and syncs of the checkout and its links, and one registered
+   * snapshot of all trees. `fixedWorker` (the worker of a session) is used as it is; else the API selects one.
+   */
+  protected async syncAndSnapshot(
+    input: Pick<Submission, 'loaded' | 'links' | 'user' | 'api' | 'profile' | 'flags' | 'output'>,
+    fixedWorker?: { id: string; sshHost: string },
+  ): Promise<{
+    state: WorkspaceState;
+    worker: { id: string; sshHost: string } | null;
+    snapshotId: string;
+    source: JobSource;
+  }> {
+    const { loaded, links, user, api, profile, flags, output } = input;
     {
       const configDir = path.dirname(loaded.file);
       const requires = profile?.requires ?? [];
-      let state = await this.resolveState(loaded, flags, user, output, requires);
+      let state = await this.resolveState(loaded, flags, user, output, requires, fixedWorker);
       let worker: { id: string; sshHost: string } | null = null;
       {
-        const selected = await api.selectWorker({ requires, workspaceId: state.id });
+        const selected = fixedWorker ?? (await api.selectWorker({ requires, workspaceId: state.id }));
         if (selected?.sshHost) {
           worker = { id: selected.id, sshHost: selected.sshHost };
           state = await this.ensureWorkerSession(state, worker, configDir, loaded.config.ignore, user.identityFile);
@@ -660,19 +700,7 @@ export class TestboxApp {
       const snapshotId = createId('snap');
       const digested = await this.snapshotTrees(ssh, user, trees, snapshotId, output);
       await api.registerSnapshot(state.id, { id: snapshotId, digest: digested.digest, workDir: digested.workDir });
-      const created = await api.createJob({
-        workspaceId: state.id,
-        snapshotId,
-        command,
-        profile: profileName,
-        artifactGlobs: profile?.artifacts ?? [],
-        requires,
-        priority: flags.priority ? Number(flags.priority) : 0,
-        timeoutMs,
-        targetWorkerId: worker?.id,
-        source,
-      });
-      return created;
+      return { state, worker, snapshotId, source };
     }
   }
 
@@ -834,6 +862,38 @@ export class TestboxApp {
     log: LogFile | null,
     submitWatch?: { requested: () => boolean; dispose: () => void },
   ): Promise<number> {
+    const followed = await this.followStream(api, jobId, output, log, submitWatch);
+    if (!followed.terminal) {
+      output.summary(detachedSummary(jobId, followed.submitDetached ? undefined : followed.logFile));
+      return ExitCode.Pass;
+    }
+    const exit = exitCodeForJob(followed.terminal.state as JobState);
+    output.summary({
+      jobId,
+      state: followed.terminal.state,
+      exitCode: followed.terminal.exitCode,
+      error: followed.terminal.error,
+      exit,
+      logFile: followed.logFile,
+    });
+    return exit;
+  }
+
+  /**
+   * Stream the log of a job until it ends, and return its terminal state. `terminal` is null when the
+   * caller detached (SIGTERM, SIGHUP, or "detach" at the Ctrl-C prompt); the job then continues.
+   */
+  protected async followStream(
+    api: HttpApi,
+    jobId: string,
+    output: Output,
+    log: LogFile | null,
+    submitWatch?: { requested: () => boolean; dispose: () => void },
+  ): Promise<{
+    terminal: { state: string; exitCode: number | null; error: string | null } | null;
+    logFile?: string;
+    submitDetached?: boolean;
+  }> {
     let terminal: { state: string; exitCode: number | null; error: string | null } | null = null;
     let detached = false;
     // One abort for the stream and for the final state request: a detach stops either at once.
@@ -855,8 +915,7 @@ export class TestboxApp {
       submitWatch?.dispose();
       if (submitWatch?.requested()) {
         // The signal came during the submit: the job is queued; do not follow it.
-        output.summary(detachedSummary(jobId));
-        return ExitCode.Pass;
+        return { terminal: null, submitDetached: true };
       }
       await log?.open();
       try {
@@ -901,20 +960,8 @@ export class TestboxApp {
           if (!detached && !isAbort(err)) throw err;
         }
       }
-      if (detached || !terminal) {
-        output.summary(detachedSummary(jobId, log?.path));
-        return ExitCode.Pass;
-      }
-      const exit = exitCodeForJob(terminal.state as JobState);
-      output.summary({
-        jobId,
-        state: terminal.state,
-        exitCode: terminal.exitCode,
-        error: terminal.error,
-        exit,
-        logFile: log?.path,
-      });
-      return exit;
+      if (detached || !terminal) return { terminal: null, logFile: log?.path };
+      return { terminal, logFile: log?.path };
     } finally {
       // On every exit, also an error of the stream: no handler stays, and the log file is closed.
       dispose();
@@ -922,7 +969,7 @@ export class TestboxApp {
     }
   }
 
-  private logFile(configDir: string, id: string): LogFile {
+  protected logFile(configDir: string, id: string): LogFile {
     return new LogFile(path.join(configDir, '.testbox', 'logs', `${id}.log`));
   }
 
@@ -987,7 +1034,7 @@ export class TestboxApp {
    * The workspace of this checkout. When there is none yet (or the state file was
    * copied from another checkout), make one, as `testbox start` would.
    */
-  private async resolveState(
+  protected async resolveState(
     loaded: LoadedConfig,
     flags: CommonFlags,
     user: UserConfig | null,
@@ -1022,7 +1069,7 @@ export class TestboxApp {
     return state;
   }
 
-  private async requireUser(direct: boolean): Promise<UserConfig | null> {
+  protected async requireUser(direct: boolean): Promise<UserConfig | null> {
     const user = await readUserConfig(this.io.homeDir);
     if (!direct && (!user?.token || !user.apiUrl)) {
       throw new CliApiError('not logged in', 'AUTH', 401);
@@ -1030,22 +1077,22 @@ export class TestboxApp {
     return user;
   }
 
-  private api(user: UserConfig): HttpApi {
+  protected api(user: UserConfig): HttpApi {
     return new HttpApi(user.apiUrl, user.token, this.io.fetchImpl);
   }
 
-  private ssh(host: string, identityFile?: string): MutagenSsh {
+  protected ssh(host: string, identityFile?: string): MutagenSsh {
     return new MutagenSsh(this.io.remote, host, identityFile);
   }
 
-  private timeoutMs(flags: CommonFlags): number {
+  protected timeoutMs(flags: CommonFlags): number {
     const seconds = flags.timeout ? Number(flags.timeout) : 30 * 60;
     if (!Number.isFinite(seconds) || seconds <= 0)
       throw new UsageError('invalid --timeout: pass a number of seconds above 0');
     return Math.round(seconds * 1000);
   }
 
-  private fail(output: Output, err: unknown): number {
+  protected fail(output: Output, err: unknown): number {
     const message = err instanceof Error ? err.message : 'failed';
     const code = exitCodeForFailure(err);
     output.failure(message, code);
@@ -1053,7 +1100,7 @@ export class TestboxApp {
   }
 }
 
-function profileOrThrow(loaded: LoadedConfig, profileName: string): ProfileConfig {
+export function profileOrThrow(loaded: LoadedConfig, profileName: string): ProfileConfig {
   const profile = Object.hasOwn(loaded.config.profiles, profileName) ? loaded.config.profiles[profileName] : undefined;
   if (profile) return profile;
   const names = Object.keys(loaded.config.profiles);
@@ -1075,7 +1122,7 @@ export function exitCodeForFailure(err: unknown): number {
  * The links of a job. verify: the links of the profile; `--link` only changes where one is.
  * run: the names given with `--link`.
  */
-function jobLinkNames(
+export function jobLinkNames(
   project: string,
   profileName: string | null,
   profile: ProfileConfig | null,
@@ -1114,7 +1161,7 @@ function otherRootsSyncingTo(sessions: MutagenSessionInfo[], stagingRel: string,
 }
 
 /** The summary when the CLI stops following a job that still runs: say how to find it again. */
-function detachedSummary(jobId: string, logFile?: string): Summary {
+export function detachedSummary(jobId: string, logFile?: string): Summary {
   return {
     jobId,
     state: 'detached',

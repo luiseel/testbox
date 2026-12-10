@@ -1,5 +1,7 @@
 import type { JobStore } from './job-store';
-import type { JobRecord, WorkerRecord } from './types';
+import { createSession, listLiveSessions } from './session-store';
+import { sessionUsesSlot } from './session-states';
+import type { JobRecord, SessionRecord, WorkerRecord } from './types';
 
 export interface PlacementWorker {
   id: string;
@@ -44,16 +46,27 @@ export function rankQueuedJobs<T extends { priority: number; createdAt: number; 
   return [...jobs].sort((a, b) => b.priority - a.priority || a.createdAt - b.createdAt || a.id.localeCompare(b.id));
 }
 
-export function toPlacementWorkers(workers: readonly WorkerRecord[], jobs: readonly JobRecord[]): PlacementWorker[] {
+/**
+ * The load of each worker. A live session uses one slot for its whole life; the jobs of a session
+ * (setup, exec, teardown) run in that slot, so they count in neither `active` nor `waiting`.
+ */
+export function toPlacementWorkers(
+  workers: readonly WorkerRecord[],
+  jobs: readonly JobRecord[],
+  sessions: readonly SessionRecord[] = [],
+): PlacementWorker[] {
   return workers.map((worker) => {
     const mine = jobs.filter((job) => job.workerId === worker.id);
-    const waiting = jobs.filter((job) => job.state === 'queued' && job.targetWorkerId === worker.id);
+    const waiting = jobs.filter((job) => job.state === 'queued' && job.targetWorkerId === worker.id && !job.sessionId);
+    const liveSessions = sessions.filter((session) => session.workerId === worker.id && sessionUsesSlot(session.state));
     return {
       id: worker.id,
       labels: worker.labels,
       capacity: worker.capacity > 0 ? worker.capacity : 1,
       lastSeen: worker.lastSeen,
-      active: mine.filter((job) => job.state === 'assigned' || job.state === 'running').length,
+      active:
+        mine.filter((job) => !job.sessionId && (job.state === 'assigned' || job.state === 'running')).length +
+        liveSessions.length,
       waiting: waiting.length,
       lastJobAt: Math.max(0, ...mine.map((job) => Math.max(job.assignedAt ?? 0, job.endedAt ?? 0))),
       sshHost: worker.sshHost ?? null,
@@ -171,13 +184,15 @@ export async function claimNextJob(
     async () => {
       const workers = await store.listWorkers();
       const records = await store.listAllJobs();
+      const sessions = await listLiveSessions(store);
       const now = clock();
-      const placement = toPlacementWorkers(workers, records);
+      const placement = toPlacementWorkers(workers, records, sessions);
       const me = placement.find((worker) => worker.id === workerId);
       if (!me || !workerIsHealthy(me, now, heartbeatTtlMs)) return null;
       if (me.active >= me.capacity) return null;
 
-      const queued = rankQueuedJobs(records.filter((job) => job.state === 'queued'));
+      // The jobs of a session run in its slot, through the session runner of its worker.
+      const queued = rankQueuedJobs(records.filter((job) => job.state === 'queued' && !job.sessionId));
       const affinities = await store.getWorkspaceAffinities(queued.map((job) => job.workspaceId));
       for (const job of queued) {
         const affinity = affinities.get(job.workspaceId) ?? null;
@@ -195,6 +210,61 @@ export async function claimNextJob(
         return store.getJob(job.id);
       }
       return null;
+    },
+    CLAIM_LOCK_TTL_MS,
+  );
+}
+
+/** The label a worker sends when it can run sessions. An older worker does not have it. */
+export const SESSIONS_LABEL = 'sessions';
+
+export type SessionSlotResult =
+  | { ok: true }
+  /** `no_slot`: the worker is up and has the labels, but all its slots are in use. */
+  | { ok: false; code: 'NO_WORKER'; message: string; reason?: 'no_slot' };
+
+/**
+ * Write a new session and its setup job when its worker has a free slot. This runs under the
+ * scheduler lock, the same lock as {@link claimNextJob}, so a job and a session never get one slot.
+ */
+export async function createSessionInSlot(
+  store: JobStore,
+  session: SessionRecord,
+  setupJob: JobRecord,
+  clock: () => number,
+  heartbeatTtlMs: number,
+): Promise<SessionSlotResult> {
+  return store.withLock(
+    'scheduler',
+    async () => {
+      const workers = await store.listWorkers();
+      const worker = workers.find((candidate) => candidate.id === session.workerId);
+      if (!worker || clock() - worker.lastSeen > heartbeatTtlMs) {
+        return { ok: false, code: 'NO_WORKER', message: `worker ${session.workerId} is not heartbeating` };
+      }
+      if (!labelsSatisfy(worker.labels, session.requires)) {
+        const need = session.requires.length > 0 ? session.requires.join(', ') : '(any worker)';
+        return {
+          ok: false,
+          code: 'NO_WORKER',
+          message: `worker ${worker.id} cannot satisfy required labels: ${need}`,
+        };
+      }
+      if (!worker.labels.includes(SESSIONS_LABEL)) {
+        return {
+          ok: false,
+          code: 'NO_WORKER',
+          message: `worker ${worker.id} is older than the API: run testbox admin upgrade`,
+        };
+      }
+      const [placement] = toPlacementWorkers([worker], await store.listAllJobs(), await listLiveSessions(store));
+      if (!placement || freeSlots(placement) <= 0) {
+        return { ok: false, code: 'NO_WORKER', message: `worker ${worker.id} has no free slot`, reason: 'no_slot' };
+      }
+      // The setup job first: the session event wakes the worker, and the worker reads the setup job at once.
+      await store.createJob(setupJob);
+      await createSession(store, session);
+      return { ok: true };
     },
     CLAIM_LOCK_TTL_MS,
   );

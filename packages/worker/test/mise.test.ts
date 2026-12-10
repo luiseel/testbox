@@ -32,7 +32,14 @@ describe('mise', () => {
 
   it('adds the mise label only when mise is on PATH', () => {
     const base = { platform: 'linux', arch: 'x64', xcodeVersion: null, iosSimulator: false, browser: false };
-    expect(capabilityLabels({ ...base, tools: ['pnpm', 'mise'] })).toEqual(['linux', 'x64', 'node', 'pnpm', 'mise']);
+    expect(capabilityLabels({ ...base, tools: ['pnpm', 'mise'] })).toEqual([
+      'linux',
+      'x64',
+      'node',
+      'sessions',
+      'pnpm',
+      'mise',
+    ]);
     expect(capabilityLabels({ ...base, tools: ['pnpm'] })).not.toContain('mise');
   });
 });

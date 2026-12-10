@@ -5,6 +5,7 @@ import { ExitCode } from '@testbox/shared';
 import { AdminApp, DEFAULT_GIT_REF, type AddWorkerFlags, type InitControlPlaneFlags, type UpgradeFlags } from './admin';
 import { exitCodeForFailure, TestboxApp, type CliIO } from './commands';
 import { DeveloperApp } from './developer';
+import { SessionApp, type ExecFlags, type SessionStartFlags } from './session-commands';
 import { Output } from './output';
 import { defaultSpawn } from './remote';
 
@@ -36,8 +37,11 @@ export function exitAfterFlush(
 }
 
 export async function runCli(argv: string[], io: Partial<CliIO> = {}): Promise<number> {
-  const json = argv.includes('--json');
-  const args = argv.filter((arg) => arg !== '--json');
+  // `--json` is a flag of testbox only before `--`: after it, the words are the command of `exec`.
+  const end = argv.indexOf('--');
+  const head = end < 0 ? argv : argv.slice(0, end);
+  const json = head.includes('--json');
+  const args = [...head.filter((arg) => arg !== '--json'), ...(end < 0 ? [] : argv.slice(end))];
   const full: CliIO = {
     stdout: io.stdout ?? process.stdout,
     stderr: io.stderr ?? process.stderr,
@@ -50,6 +54,7 @@ export async function runCli(argv: string[], io: Partial<CliIO> = {}): Promise<n
     fetchImpl: io.fetchImpl,
   };
   const app = new TestboxApp(full, json);
+  const sessionApp = new SessionApp(full, json);
   const adminApp = new AdminApp(full, json);
   const developerApp = new DeveloperApp(full, json);
   let code = 0;
@@ -205,6 +210,70 @@ export async function runCli(argv: string[], io: Partial<CliIO> = {}): Promise<n
     .action(async (jobId: string) => {
       code = await app.artifacts(jobId);
     });
+
+  const session = program
+    .command('session')
+    .description('a worker slot and folder that stay between commands: start one, run testbox exec in it, stop it');
+
+  linkFlag(
+    session
+      .command('start')
+      .description('start a session of a profile: sync, snapshot, take a slot, and run the setup of the profile')
+      .requiredOption('--profile <name>', 'profile from testbox.yml')
+      .option('--idle-timeout <seconds>', 'end the session after this long with no exec (default 600)')
+      .option('--max-life <seconds>', 'end the session after this long (default 7200)')
+      .option('--quiet', 'do not print the setup log; it is still written to .testbox/logs/<job-id>.log')
+      .option('--ssh-host <host>', 'ssh config host'),
+  ).action(async (opts: SessionStartFlags) => {
+    code = await sessionApp.sessionStart(opts);
+  });
+
+  session
+    .command('status')
+    .description('show the state of a session, its times, and its background execs')
+    .argument('<session-id>')
+    .action(async (id: string) => {
+      code = await sessionApp.sessionStatus(id);
+    });
+
+  session
+    .command('stop')
+    .description('end a session: the worker runs its teardown and frees the slot')
+    .argument('<session-id>')
+    .action(async (id: string) => {
+      code = await sessionApp.sessionStop(id);
+    });
+
+  session
+    .command('logs')
+    .description('print the log of a background exec of a session')
+    .argument('<session-id>')
+    .argument('<name>', 'the --name of the background exec')
+    .option('--follow', 'stream until it ends')
+    .action(async (id: string, name: string, opts: { follow?: boolean }) => {
+      code = await sessionApp.sessionLogs(id, name, Boolean(opts.follow));
+    });
+
+  linkFlag(
+    program
+      .command('exec')
+      .description('run a command in a session: testbox exec <session-id> [flags] -- <command>')
+      .argument('<session-id>')
+      .argument('[command...]', 'the command, after --; one argument is a shell line')
+      .option('--sync', 'send the changes of this checkout to the session first')
+      .option(
+        '--pull <glob>',
+        'download the matching files into .testbox/<session-id>/ (repeatable)',
+        (value: string, previous: string[] = []) => [...previous, value],
+      )
+      .option('--timeout <seconds>', 'exec timeout in seconds (default 1800)')
+      .option('--background', 'start a process that runs until it exits or the session ends; needs --name')
+      .option('--name <name>', 'the name of a background exec')
+      .option('--quiet', 'do not print the log; it is still written to .testbox/logs/<job-id>.log')
+      .option('--ssh-host <host>', 'ssh config host'),
+  ).action(async (id: string, words: string[], opts: ExecFlags) => {
+    code = await sessionApp.exec(id, words, opts);
+  });
 
   const admin = program.command('admin').description('set up the control plane, workers, and users over SSH');
 

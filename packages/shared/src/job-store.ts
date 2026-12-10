@@ -6,6 +6,7 @@ import type {
   JobEvent,
   JobRecord,
   LogLine,
+  SkippedFile,
   SnapshotRecord,
   UserRecord,
   WorkerRecord,
@@ -102,6 +103,11 @@ function encodeJob(job: JobRecord): Record<string, string> {
     pgid: job.pgid === null ? '' : String(job.pgid),
     retentionUntil: String(job.retentionUntil),
     queueKey: job.queueKey,
+    // `?? ''`: a record from before sessions, or a test fixture, has no such field.
+    sessionId: job.sessionId ?? '',
+    sessionSync: job.sessionSync ? '1' : '0',
+    sessionBackground: job.sessionBackground ?? '',
+    skipped: JSON.stringify(job.skipped ?? []),
   };
 }
 
@@ -137,6 +143,10 @@ function decodeJob(raw: Record<string, string>): JobRecord | null {
     pgid: num(raw.pgid),
     retentionUntil: Number(raw.retentionUntil || 0),
     queueKey: raw.queueKey || '',
+    sessionId: raw.sessionId || null,
+    sessionSync: raw.sessionSync === '1',
+    sessionBackground: raw.sessionBackground || null,
+    skipped: JSON.parse(raw.skipped || '[]') as SkippedFile[],
   };
 }
 
@@ -306,6 +316,7 @@ export class JobStore {
       await this.redis.sadd(this.k(`user:${job.ownerId}:jobs`), job.id);
       await this.redis.sadd(this.k(`ws:${job.workspaceId}:jobs`), job.id);
       if (job.queueKey) await this.redis.sadd(job.queueKey, job.id);
+      if (job.sessionId) await this.redis.sadd(this.k(`session:${job.sessionId}:jobs`), job.id);
       await this.publish({
         jobId: job.id,
         type: 'state',
@@ -497,6 +508,13 @@ export class JobStore {
     return rows.map((row) => JSON.parse(row) as AuditEntry);
   }
 
+  /** The files of `artifactGlobs` that the worker did not upload. Set before the terminal state. */
+  async setSkipped(id: string, skipped: SkippedFile[]): Promise<void> {
+    const job = await this.getJob(id);
+    if (!job || isTerminal(job.state)) return;
+    await this.redis.hset(this.jobKey(id), 'skipped', JSON.stringify(skipped));
+  }
+
   async setPgid(id: string, pgid: number): Promise<void> {
     const job = await this.getJob(id);
     if (!job || isTerminal(job.state)) return;
@@ -528,9 +546,10 @@ export class JobStore {
     await this.redis.srem(this.k(`user:${job.ownerId}:jobs`), id);
     await this.redis.srem(this.k(`ws:${job.workspaceId}:jobs`), id);
     await this.redis.srem(this.k('active'), id);
+    if (job.sessionId) await this.redis.srem(this.k(`session:${job.sessionId}:jobs`), id);
   }
 
-  private async publish(event: JobEvent): Promise<void> {
+  async publish(event: JobEvent): Promise<void> {
     await this.redis.publish(this.k('events'), JSON.stringify(event));
   }
 }

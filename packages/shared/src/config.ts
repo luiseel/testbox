@@ -20,7 +20,16 @@ export const DEFAULT_IGNORE = [
 ];
 
 const profileObject = z.object({
-  cmd: z.string().min(1),
+  /** The command of `verify`. Optional for a profile that only starts sessions (it then needs `setup`). */
+  cmd: z.string().min(1).optional(),
+  /** Runs when a session of this profile starts. */
+  setup: z.string().min(1).optional(),
+  /** Runs when a session of this profile ends: on stop, on expiry, and after a worker restart. */
+  teardown: z.string().min(1).optional(),
+  /** Seconds without a foreground exec before a session of this profile ends. */
+  idleTimeout: z.number().int().positive().optional(),
+  /** Seconds a session of this profile can live. */
+  maxLife: z.number().int().positive().optional(),
   artifacts: z.array(z.string()).default([]),
   requires: z.array(z.string()).default([]),
   /** Other checkouts that are snapshotted next to this one; each lands in a sibling folder of this tree. */
@@ -54,6 +63,12 @@ const configSchema = z
   .superRefine((config, ctx) => {
     // With links, the main tree is the folder <project> in the snapshot: a link of that name would overwrite it.
     for (const [name, profile] of Object.entries(config.profiles)) {
+      if (!profile.cmd && !profile.setup) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `profile ${name}: set cmd (for verify), setup (for sessions), or both`,
+        });
+      }
       if (profile.links.some((link) => link.toLowerCase() === config.project.toLowerCase())) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,

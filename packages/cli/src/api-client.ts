@@ -1,14 +1,31 @@
-import { ExitCode, exitCodeForApiError, type JobSource, type JobState } from '@testbox/shared';
+import {
+  ExitCode,
+  exitCodeForApiError,
+  type JobSource,
+  type JobState,
+  type SessionIgnore,
+  type SessionRecord,
+  type SkippedFile,
+} from '@testbox/shared';
 
 export class CliApiError extends Error {
   constructor(
     message: string,
     readonly code: string,
     readonly status: number,
+    /** Why, for codes that have one (SESSION_GONE: not_found, expired, stopped). */
+    readonly reason?: string,
   ) {
     super(message);
     this.name = 'CliApiError';
   }
+}
+
+/** `GET /sessions/:id`. It never has the session env: that stays on the worker. */
+export interface SessionView {
+  session: SessionRecord;
+  background: { name: string; jobId: string; state: string | null }[];
+  worker: { id: string; sshHost: string | null };
 }
 
 export interface WorkerStatus {
@@ -63,7 +80,7 @@ export function exitCodeForCliError(err: unknown): number | null {
   return null;
 }
 
-interface JobPayload {
+export interface JobPayload {
   id: string;
   state: JobState;
   exitCode: number | null;
@@ -71,6 +88,12 @@ interface JobPayload {
   profile: string | null;
   command: string;
   source?: JobSource | null;
+  sessionId?: string | null;
+  sessionSync?: boolean;
+  sessionBackground?: string | null;
+  skipped?: SkippedFile[];
+  createdAt?: number;
+  startedAt?: number | null;
 }
 
 /** The result of the health check. `refused`: the host answers, nothing listens. `unreachable`: no answer at all. */
@@ -130,7 +153,7 @@ export class HttpApi {
       }),
     );
     const text = await this.transport(() => response.text());
-    let parsed: { error?: { code?: string; message?: string } } = {};
+    let parsed: { error?: { code?: string; message?: string; reason?: string } } = {};
     if (text) {
       try {
         parsed = JSON.parse(text) as typeof parsed;
@@ -143,6 +166,7 @@ export class HttpApi {
         parsed.error?.message ?? response.statusText,
         parsed.error?.code ?? 'BAD_REQUEST',
         response.status,
+        parsed.error?.reason,
       );
     }
     return parsed as T;
@@ -288,6 +312,37 @@ export class HttpApi {
     };
   }
 
+  async createSession(input: {
+    workspaceId: string;
+    snapshotId: string;
+    targetWorkerId: string;
+    profile: string;
+    requires: string[];
+    setup: string | null;
+    teardown: string | null;
+    idleMs?: number;
+    maxMs?: number;
+    ignore: SessionIgnore;
+    source?: JobSource;
+  }): Promise<{ session: SessionRecord; setupJobId: string }> {
+    return this.request('POST', '/v1/sessions', input);
+  }
+
+  async getSession(id: string): Promise<SessionView> {
+    return this.request('GET', `/v1/sessions/${encodeURIComponent(id)}`);
+  }
+
+  async execSession(
+    id: string,
+    input: { command: string; timeoutMs?: number; pull?: string[]; background?: string; snapshotId?: string },
+  ): Promise<{ job: JobPayload }> {
+    return this.request('POST', `/v1/sessions/${encodeURIComponent(id)}/exec`, input);
+  }
+
+  async stopSession(id: string): Promise<{ session: SessionRecord }> {
+    return this.request('POST', `/v1/sessions/${encodeURIComponent(id)}/stop`);
+  }
+
   async listArtifacts(id: string): Promise<{ path: string; size: number }[]> {
     const body = await this.request<{ files: { path: string; size: number }[] }>('GET', `/v1/jobs/${id}/artifacts`);
     return body.files;
@@ -320,14 +375,16 @@ export class HttpApi {
       const text = await this.transport(() => response.text());
       let code = 'BAD_REQUEST';
       let message = response.statusText;
+      let reason: string | undefined;
       try {
-        const parsed = JSON.parse(text) as { error?: { code?: string; message?: string } };
+        const parsed = JSON.parse(text) as { error?: { code?: string; message?: string; reason?: string } };
         code = parsed.error?.code ?? code;
         message = parsed.error?.message ?? message;
+        reason = parsed.error?.reason;
       } catch {
         // ignore
       }
-      throw new CliApiError(message, code, response.status);
+      throw new CliApiError(message, code, response.status, reason);
     }
     const reader = response.body.getReader();
     const decoder = new TextDecoder();

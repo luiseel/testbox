@@ -1,3 +1,4 @@
+import { SESSIONS_LABEL } from '@testbox/shared';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 
@@ -46,7 +47,8 @@ export function capabilityLabels(input: {
   tools?: readonly string[];
   extra?: readonly string[];
 }): string[] {
-  const labels = [osLabel(input.platform), archLabel(input.arch), 'node'];
+  // `sessions`: this worker runs testbox sessions. The API does not send a session to a worker without it.
+  const labels = [osLabel(input.platform), archLabel(input.arch), 'node', SESSIONS_LABEL];
   const found = new Set(input.tools ?? []);
   labels.push(...TOOL_LABELS.filter((tool) => found.has(tool)));
   if (input.platform === 'darwin') {

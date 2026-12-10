@@ -3,7 +3,16 @@ import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createId, createSnapshot, JobStore, writeRetention, type JobRecord } from '@testbox/shared';
+import {
+  claimNextJob,
+  createId,
+  createSnapshot,
+  getSession,
+  JobStore,
+  transitionSession,
+  writeRetention,
+  type JobRecord,
+} from '@testbox/shared';
 import { Daemon, startDaemon } from '@testbox/worker';
 import { CleanupService } from '../src/cleanup.service';
 import { createApp } from '../src/create-app';
@@ -739,6 +748,377 @@ describe('auth and ownership', () => {
     expect(changed.status).toBe(409);
   });
 });
+
+describe('sessions: routes', () => {
+  const open: { close: () => Promise<void> }[] = [];
+  afterEach(async () => {
+    while (open.length) {
+      const ctx = open.pop();
+      if (ctx) await ctx.close();
+    }
+  });
+
+  // The daemon heartbeats but does not process: these tests check the API, not the session runner.
+  const sessionLabels = ['linux', 'node', 'sessions'];
+
+  it('gives another user 404 SESSION_GONE not_found on every route of a session', async () => {
+    const ctx = await boot({ labels: sessionLabels });
+    open.push(ctx);
+    const alice = await user(ctx, 'alice');
+    const bob = await user(ctx, 'bob');
+    const started = await startSession(ctx, alice.token);
+    expect(started.status).toBe(201);
+    const id = started.json.session.id as string;
+    for (const [method, route, body] of [
+      ['GET', `/v1/sessions/${id}`, undefined],
+      ['POST', `/v1/sessions/${id}/exec`, { command: 'true' }],
+      ['POST', `/v1/sessions/${id}/stop`, undefined],
+      ['GET', '/v1/sessions/sess_000000000000000000000000', undefined],
+    ] as const) {
+      const response = await call(ctx, bob.token, method, route, body);
+      expect(response.status).toBe(404);
+      expect(response.json.error).toMatchObject({ code: 'SESSION_GONE', reason: 'not_found' });
+    }
+    const foreign = await call(ctx, bob.token, 'POST', '/v1/sessions', {
+      ...(started.body as Json),
+    });
+    expect(foreign.status).toBe(404);
+  });
+
+  it('holds the slot: no second session, no job, and the workers route shows it', async () => {
+    const ctx = await boot({ labels: sessionLabels, capacity: 1 });
+    open.push(ctx);
+    const alice = await user(ctx, 'alice');
+    const started = await startSession(ctx, alice.token);
+    expect(started.status).toBe(201);
+    expect(started.json.session).toMatchObject({ state: 'starting', workerId: `worker-${ctx.prefix}` });
+    expect(started.json.setupJobId).toEqual(expect.stringMatching(/^job_/));
+    const id = started.json.session.id as string;
+    for (let i = 0; i < 3; i++) {
+      expect((await call(ctx, alice.token, 'POST', `/v1/sessions/${id}/exec`, { command: 'true' })).status).toBe(201);
+    }
+    const workers = await call(ctx, alice.token, 'GET', '/v1/workers');
+    expect(workers.json.workers).toMatchObject([{ active: 1, waiting: 0, freeSlots: 0 }]);
+
+    const second = await startSession(ctx, alice.token);
+    expect(second.status).toBe(503);
+    expect(second.json.error).toMatchObject({
+      code: 'NO_WORKER',
+      reason: 'no_slot',
+      message: `worker worker-${ctx.prefix} has no free slot`,
+    });
+    const store = ctx.app.get<JobStore>(JOB_STORE);
+    const queued = await submit(ctx, alice.token, { command: 'true', targetWorkerId: `worker-${ctx.prefix}` });
+    expect(queued.status).toBe(201);
+    expect(await claimNextJob(store, `worker-${ctx.prefix}`, Date.now, 15_000, 15_000)).toBeNull();
+  });
+
+  it('refuses a worker that is older than the API', async () => {
+    const ctx = await boot({ labels: ['linux', 'node'] });
+    open.push(ctx);
+    const alice = await user(ctx, 'alice');
+    const started = await startSession(ctx, alice.token);
+    expect(started.status).toBe(503);
+    expect(started.json.error.message).toBe(
+      `worker worker-${ctx.prefix} is older than the API: run testbox admin upgrade`,
+    );
+  });
+
+  it('answers 410 expired after the lease of the worker ends, and ends the queued execs', async () => {
+    const ctx = await boot({ labels: sessionLabels, leaseMs: 300, sweeperMs: 100 });
+    open.push(ctx);
+    const alice = await user(ctx, 'alice');
+    const started = await startSession(ctx, alice.token);
+    const id = started.json.session.id as string;
+    const exec = await call(ctx, alice.token, 'POST', `/v1/sessions/${id}/exec`, { command: 'true' });
+    await waitFor(
+      async () => (await call(ctx, alice.token, 'GET', `/v1/sessions/${id}`)).json.session.state === 'expired',
+    );
+    expect((await call(ctx, alice.token, 'GET', `/v1/sessions/${id}`)).json.session).toMatchObject({
+      reason: 'expired',
+      error: 'worker lost',
+    });
+    const late = await call(ctx, alice.token, 'POST', `/v1/sessions/${id}/exec`, { command: 'true' });
+    expect(late.status).toBe(410);
+    expect(late.json.error).toMatchObject({ code: 'SESSION_GONE', reason: 'expired' });
+    expect(await waitJob(ctx, alice.token, exec.json.job.id as string)).toMatchObject({
+      state: 'cancelled',
+      error: 'session_expired',
+    });
+  });
+
+  it('answers 410 stopped after a stop, and a second stop is not an error', async () => {
+    const ctx = await boot({ labels: sessionLabels });
+    open.push(ctx);
+    const alice = await user(ctx, 'alice');
+    const started = await startSession(ctx, alice.token);
+    const id = started.json.session.id as string;
+    const stopped = await call(ctx, alice.token, 'POST', `/v1/sessions/${id}/stop`);
+    expect(stopped.status).toBe(201);
+    expect(stopped.json.session).toMatchObject({ stopRequested: true });
+    const late = await call(ctx, alice.token, 'POST', `/v1/sessions/${id}/exec`, { command: 'true' });
+    expect(late.status).toBe(410);
+    expect(late.json.error).toMatchObject({ code: 'SESSION_GONE', reason: 'stopped' });
+    expect((await call(ctx, alice.token, 'POST', `/v1/sessions/${id}/stop`)).status).toBe(201);
+  });
+
+  it('refuses a snapshot of another workspace, a background exec with pull, and a name in use', async () => {
+    const ctx = await boot({ labels: sessionLabels, capacity: 2 });
+    open.push(ctx);
+    const alice = await user(ctx, 'alice');
+    const started = await startSession(ctx, alice.token);
+    const id = started.json.session.id as string;
+    const other = await registerSnapshot(ctx, alice.token);
+    const wrong = await call(ctx, alice.token, 'POST', `/v1/sessions/${id}/exec`, {
+      command: 'true',
+      snapshotId: other.snapshotId,
+    });
+    expect(wrong.status).toBe(409);
+    const pull = await call(ctx, alice.token, 'POST', `/v1/sessions/${id}/exec`, {
+      command: 'true',
+      background: 'api',
+      pull: ['out/*'],
+    });
+    expect(pull.status).toBe(400);
+    const first = await call(ctx, alice.token, 'POST', `/v1/sessions/${id}/exec`, {
+      command: 'serve',
+      background: 'api',
+    });
+    expect(first.status).toBe(201);
+    expect(first.json.job).toMatchObject({ sessionBackground: 'api', sessionId: id, profile: null });
+    const again = await call(ctx, alice.token, 'POST', `/v1/sessions/${id}/exec`, {
+      command: 'serve',
+      background: 'api',
+    });
+    expect(again.status).toBe(409);
+    const view = await call(ctx, alice.token, 'GET', `/v1/sessions/${id}`);
+    expect(view.json.background).toEqual([{ name: 'api', jobId: first.json.job.id, state: 'queued' }]);
+  });
+
+  it('does not supersede a queued job of the profile of the session', async () => {
+    const ctx = await boot({ labels: sessionLabels, capacity: 2 });
+    open.push(ctx);
+    const alice = await user(ctx, 'alice');
+    const snap = await registerSnapshot(ctx, alice.token);
+    const verify = await call(ctx, alice.token, 'POST', '/v1/jobs', {
+      workspaceId: snap.workspaceId,
+      snapshotId: snap.snapshotId,
+      command: 'true',
+      profile: 'drive',
+    });
+    expect(verify.status).toBe(201);
+    const started = await startSession(ctx, alice.token, { snapshot: snap });
+    expect(started.status).toBe(201);
+    expect((await call(ctx, alice.token, 'GET', `/v1/jobs/${verify.json.job.id}`)).json.job.state).toBe('queued');
+  });
+
+  it('streams the log of an exec like a job, and its pulled file downloads from the API', async () => {
+    const ctx = await boot({ labels: sessionLabels });
+    open.push(ctx);
+    const alice = await user(ctx, 'alice');
+    const started = await startSession(ctx, alice.token, { setup: 'echo setting up' });
+    const id = started.json.session.id as string;
+    await ctx.daemon?.startProcessing();
+    expect((await waitJob(ctx, alice.token, started.json.setupJobId as string)).state).toBe('succeeded');
+    const exec = await call(ctx, alice.token, 'POST', `/v1/sessions/${id}/exec`, {
+      command: 'mkdir -p out && echo hi > out/a.txt && echo line1 && echo line2 >&2',
+      pull: ['out/*'],
+    });
+    expect(exec.status).toBe(201);
+    const jobId = exec.json.job.id as string;
+    const sse = await collectSse(ctx, alice.token, jobId);
+    expect(sse.logs).toEqual(expect.arrayContaining(['line1', 'line2']));
+    expect(JSON.parse(sse.done)).toMatchObject({ state: 'succeeded', exitCode: 0 });
+    const logs = await call(ctx, alice.token, 'GET', `/v1/jobs/${jobId}/logs`);
+    expect((logs.json.lines as Json[]).map((line) => line.line)).toEqual(expect.arrayContaining(['line1', 'line2']));
+    const job = await waitJob(ctx, alice.token, jobId);
+    expect(job.skipped).toEqual([]);
+    const file = await fetch(`${ctx.base}/v1/jobs/${jobId}/artifacts/content?path=out/a.txt`, {
+      headers: { authorization: `Bearer ${alice.token}` },
+    });
+    expect(await file.text()).toBe('hi\n');
+    // A session job has no profile: it is not in the typical duration of the profile of the session.
+    expect(
+      (await call(ctx, alice.token, 'GET', `/v1/workers?project=x&profile=drive`)).json.typicalDurationMs,
+    ).toBeNull();
+  });
+
+  it('cleans a final session after its retention and keeps a live one', async () => {
+    const ctx = await boot({ labels: sessionLabels, capacity: 2 });
+    open.push(ctx);
+    const alice = await user(ctx, 'alice');
+    const live = (await startSession(ctx, alice.token)).json.session.id as string;
+    const done = (await startSession(ctx, alice.token)).json.session.id as string;
+    const store = ctx.app.get<JobStore>(JOB_STORE);
+    await transitionSession(store, done, ['starting'], 'failed', { reason: 'stopped', error: 'setup failed' });
+    const cleanup = ctx.app.get(CleanupService);
+    await cleanup.runOnce(Date.now() + 365 * 24 * 60 * 60 * 1000);
+    expect(await getSession(store, done)).toBeNull();
+    expect(await getSession(store, live)).not.toBeNull();
+  });
+});
+
+describe('sessions: use cases', () => {
+  const open: { close: () => Promise<void> }[] = [];
+  afterEach(async () => {
+    while (open.length) {
+      const ctx = open.pop();
+      if (ctx) await ctx.close();
+    }
+  });
+  const sessionLabels = ['linux', 'node', 'sessions'];
+
+  async function execAndWait(ctx: Ctx, token: string, id: string, body: Json) {
+    const exec = await call(ctx, token, 'POST', `/v1/sessions/${id}/exec`, body);
+    if (exec.status !== 201) throw new Error(JSON.stringify(exec.json));
+    const job = await waitJob(ctx, token, exec.json.job.id as string);
+    const logs = await call(ctx, token, 'GET', `/v1/jobs/${job.id}/logs`);
+    return { job, lines: (logs.json.lines as Json[]).map((line) => line.line as string) };
+  }
+
+  it('a debug loop: each exec with --sync sees the new files and the build output of earlier execs', async () => {
+    const ctx = await boot({ labels: sessionLabels });
+    open.push(ctx);
+    const alice = await user(ctx, 'alice');
+    const snap = await registerSnapshot(ctx, alice.token, { 'main.txt': 'v1\n' });
+    const started = await startSession(ctx, alice.token, { snapshot: snap });
+    const id = started.json.session.id as string;
+    await ctx.daemon?.startProcessing();
+    const build = await execAndWait(ctx, alice.token, id, { command: 'mkdir -p build && echo kept > build/out' });
+    expect(build.job.state).toBe('succeeded');
+    for (const version of ['v2', 'v3', 'v4']) {
+      await writeFile(path.join(ctx.dataDir, snap.stagingRel, 'main.txt'), `${version}\n`);
+      const snapshotId = await snapshotOf(ctx, alice.token, snap.workspaceId, snap.stagingRel);
+      const run = await execAndWait(ctx, alice.token, id, { command: 'cat main.txt build/out', snapshotId });
+      expect(run.job).toMatchObject({ state: 'succeeded', sessionSync: true });
+      expect(run.lines).toEqual(expect.arrayContaining([version, 'kept']));
+    }
+    expect((await call(ctx, alice.token, 'POST', `/v1/sessions/${id}/stop`)).status).toBe(201);
+  });
+
+  it('a service: a background server writes its port to the session env, and a later exec reaches it', async () => {
+    const ctx = await boot({ labels: sessionLabels });
+    open.push(ctx);
+    const alice = await user(ctx, 'alice');
+    const started = await startSession(ctx, alice.token);
+    const id = started.json.session.id as string;
+    await ctx.daemon?.startProcessing();
+    const server = [
+      "const s = require('http').createServer((q, r) => r.end('pong'));",
+      "s.listen(0, '127.0.0.1', () => require('fs').appendFileSync(process.env.TESTBOX_SESSION_ENV, 'PORT=' + s.address().port + '\\n'));",
+    ].join(' ');
+    const bg = await call(ctx, alice.token, 'POST', `/v1/sessions/${id}/exec`, {
+      command: `node -e ${shellQuote(server)}`,
+      background: 'api',
+    });
+    expect(bg.status).toBe(201);
+    const client =
+      "fetch('http://127.0.0.1:' + process.env.PORT).then((r) => r.text()).then((t) => console.log(t + ' ' + process.env.PORT))";
+    let port = 0;
+    await waitFor(async () => {
+      const run = await execAndWait(ctx, alice.token, id, {
+        command: `test -n "$PORT" && node -e ${shellQuote(client)}`,
+      });
+      const line = run.lines.find((entry) => entry.startsWith('pong '));
+      if (line) port = Number(line.split(' ')[1]);
+      return port > 0;
+    });
+    expect(await (await fetch(`http://127.0.0.1:${port}`)).text()).toBe('pong');
+    expect((await call(ctx, alice.token, 'POST', `/v1/sessions/${id}/stop`)).status).toBe(201);
+    expect(await waitJob(ctx, alice.token, bg.json.job.id as string)).toMatchObject({
+      state: 'cancelled',
+      error: 'session_stopped',
+    });
+    await expect(fetch(`http://127.0.0.1:${port}`)).rejects.toThrow();
+  });
+
+  it('a resource: setup makes it, execs use it through the session env, and teardown removes it', async () => {
+    const ctx = await boot({ labels: sessionLabels });
+    open.push(ctx);
+    const alice = await user(ctx, 'alice');
+    const resource = path.join(ctx.dataDir, `resource-${Math.random().toString(16).slice(2)}`);
+    const started = await startSession(ctx, alice.token, {
+      setup: `mkdir -p ${shellQuote(resource)} && echo "RES=${resource}" >> "$TESTBOX_SESSION_ENV"`,
+      teardown: 'rm -rf "$RES"',
+    });
+    const id = started.json.session.id as string;
+    await ctx.daemon?.startProcessing();
+    for (let i = 0; i < 2; i++) {
+      const use = await execAndWait(ctx, alice.token, id, { command: 'test -d "$RES" && echo used >> "$RES/log"' });
+      expect(use.job.state).toBe('succeeded');
+    }
+    expect(await readFile(path.join(resource, 'log'), 'utf8')).toBe('used\nused\n');
+    expect((await call(ctx, alice.token, 'POST', `/v1/sessions/${id}/stop`)).status).toBe(201);
+    await waitFor(
+      async () => (await call(ctx, alice.token, 'GET', `/v1/sessions/${id}`)).json.session.cleanedAt !== null,
+    );
+    await expect(readFile(path.join(resource, 'log'), 'utf8')).rejects.toThrow();
+  });
+});
+
+async function registerSnapshot(
+  ctx: Ctx,
+  token: string,
+  files: Record<string, string> = {},
+): Promise<{ workspaceId: string; stagingRel: string; snapshotId: string }> {
+  const ws = await call(ctx, token, 'POST', '/v1/workspaces', {
+    project: `p${Math.random().toString(16).slice(2, 6)}`,
+  });
+  const stagingRel = ws.json.stagingRel as string;
+  const staging = path.join(ctx.dataDir, stagingRel);
+  await mkdir(staging, { recursive: true });
+  await writeFile(path.join(staging, 'keep.txt'), 'keep\n');
+  for (const [name, text] of Object.entries(files)) {
+    await mkdir(path.dirname(path.join(staging, name)), { recursive: true });
+    await writeFile(path.join(staging, name), text);
+  }
+  const snapshotId = await snapshotOf(ctx, token, ws.json.id as string, stagingRel);
+  return { workspaceId: ws.json.id as string, stagingRel, snapshotId };
+}
+
+/** Take and register a snapshot of the staging tree of a workspace, as the CLI does over SSH. */
+async function snapshotOf(ctx: Ctx, token: string, workspaceId: string, stagingRel: string): Promise<string> {
+  const snapshotId = createId('snap');
+  const snap = await createSnapshot({
+    dataDir: ctx.dataDir,
+    stagingRel,
+    snapshotId,
+    ignore: ['node_modules', '.git', '.env', 'build'],
+    retentionMs: 60_000,
+  });
+  const registered = await call(ctx, token, 'POST', `/v1/workspaces/${workspaceId}/snapshots`, {
+    id: snapshotId,
+    digest: snap.digest,
+  });
+  if (registered.status !== 201) throw new Error(JSON.stringify(registered.json));
+  return snapshotId;
+}
+
+async function startSession(
+  ctx: Ctx,
+  token: string,
+  opts: {
+    snapshot?: { workspaceId: string; snapshotId: string };
+    setup?: string | null;
+    teardown?: string | null;
+    idleMs?: number;
+    maxMs?: number;
+  } = {},
+) {
+  const snap = opts.snapshot ?? (await registerSnapshot(ctx, token));
+  const body = {
+    workspaceId: snap.workspaceId,
+    snapshotId: snap.snapshotId,
+    targetWorkerId: `worker-${ctx.prefix}`,
+    profile: 'drive',
+    setup: opts.setup ?? null,
+    teardown: opts.teardown ?? null,
+    idleMs: opts.idleMs,
+    maxMs: opts.maxMs,
+    ignore: { main: ['node_modules', '.git', '.env', 'build'], links: [] },
+  };
+  return { ...(await call(ctx, token, 'POST', '/v1/sessions', body)), body };
+}
 
 interface Ctx {
   app: INestApplication;

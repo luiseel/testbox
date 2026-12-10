@@ -238,8 +238,20 @@ describe('artifacts', () => {
     await mkdir(path.join(root, 'out', 'nested'), { recursive: true });
     await writeFile(path.join(root, 'out', 'nested', 'a.txt'), 'hi');
     await writeFile(path.join(root, 'skip.txt'), 'no');
-    const files = await collectArtifacts(root, ['out/**'], 1024);
+    const { files, skipped } = await collectArtifacts(root, ['out/**'], 1024);
     expect(files.map((file) => file.relPath)).toEqual(['out/nested/a.txt']);
+    expect(skipped).toEqual([]);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it('reports a match over the size limit as skipped, and does not upload it', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'art-'));
+    await mkdir(path.join(root, 'out'), { recursive: true });
+    await writeFile(path.join(root, 'out', 'small.txt'), '0123456789');
+    await writeFile(path.join(root, 'out', 'big.txt'), '0123456789X');
+    const { files, skipped } = await collectArtifacts(root, ['out/*'], 10);
+    expect(files.map((file) => file.relPath)).toEqual(['out/small.txt']);
+    expect(skipped).toEqual([{ path: 'out/big.txt', reason: 'too_large' }]);
     await rm(root, { recursive: true, force: true });
   });
 });

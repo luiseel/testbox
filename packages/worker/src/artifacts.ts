@@ -1,6 +1,6 @@
 import { readdir, stat } from 'fs/promises';
 import path from 'path';
-import { matchGlob } from '@testbox/shared';
+import { matchGlob, type SkippedFile } from '@testbox/shared';
 
 export interface ArtifactFile {
   relPath: string;
@@ -8,19 +8,24 @@ export interface ArtifactFile {
   size: number;
 }
 
+/** The files that match `patterns` under `root`, and the matches that are too large to upload. */
 export async function collectArtifacts(
   root: string,
   patterns: readonly string[],
   maxFileBytes: number,
-): Promise<ArtifactFile[]> {
-  if (patterns.length === 0) return [];
-  const rootAbs = path.resolve(root);
+): Promise<{ files: ArtifactFile[]; skipped: SkippedFile[] }> {
   const found: ArtifactFile[] = [];
+  const skipped: SkippedFile[] = [];
+  if (patterns.length === 0) return { files: found, skipped };
+  const rootAbs = path.resolve(root);
 
   async function considerFile(abs: string, rel: string): Promise<void> {
     const info = await stat(abs);
     if (!info.isFile()) return;
-    if (info.size > maxFileBytes) return;
+    if (info.size > maxFileBytes) {
+      skipped.push({ path: rel, reason: 'too_large' });
+      return;
+    }
     const resolved = path.resolve(abs);
     if (resolved !== rootAbs && !resolved.startsWith(rootAbs + path.sep)) return;
     found.push({ relPath: rel, absPath: resolved, size: info.size });
@@ -47,5 +52,5 @@ export async function collectArtifacts(
   }
 
   await walk(rootAbs, '', false);
-  return found;
+  return { files: found, skipped };
 }

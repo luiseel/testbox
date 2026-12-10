@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ApiUnreachableError, HttpApi, isAbort } from '../src/api-client';
+import { ApiUnreachableError, CliApiError, exitCodeForCliError, HttpApi, isAbort } from '../src/api-client';
 
 describe('HttpApi transport errors', () => {
   it('reports a connection that drops mid-stream as unreachable, not as a failed job', async () => {
@@ -39,5 +39,17 @@ describe('HttpApi transport errors', () => {
   it('names an API address that is not a URL without throwing', () => {
     const err = new ApiUnreachableError('10.0.0.5:3000', new Error('Invalid URL'));
     expect(err.message).toBe('cannot reach the API at 10.0.0.5:3000: Invalid URL');
+  });
+
+  it.each([
+    ['a request', (api: HttpApi) => api.getJob('job_1')],
+    ['the event stream', (api: HttpApi) => api.stream('job_1', () => undefined, new AbortController().signal)],
+  ])('keeps the reason of an API error in %s, and a gone session exits 22', async (_what, call) => {
+    const body = JSON.stringify({ error: { code: 'SESSION_GONE', message: 'session expired', reason: 'expired' } });
+    const fetchImpl = (async () => new Response(body, { status: 410 })) as typeof fetch;
+    const err: unknown = await call(new HttpApi('http://api.test', 'tok', fetchImpl)).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(CliApiError);
+    expect(err).toMatchObject({ code: 'SESSION_GONE', status: 410, reason: 'expired', message: 'session expired' });
+    expect(exitCodeForCliError(err)).toBe(22);
   });
 });

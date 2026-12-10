@@ -8,7 +8,8 @@ export class AllExceptionsFilter implements ExceptionFilter {
     const res = host.switchToHttp().getResponse<Response>();
     if (res.headersSent) return;
     if (exception instanceof AppError) {
-      res.status(exception.status).json({ error: { code: exception.code, message: exception.message } });
+      const error = { code: exception.code, message: exception.message };
+      res.status(exception.status).json({ error: exception.reason ? { ...error, reason: exception.reason } : error });
       return;
     }
     if (exception instanceof HttpException) {

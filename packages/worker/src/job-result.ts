@@ -1,0 +1,25 @@
+import type { JobState } from '@testbox/shared';
+
+/** The largest file the worker uploads as an artifact; the API refuses a larger one. */
+export const ARTIFACT_MAX_BYTES = 50 * 1024 * 1024;
+
+/** The log line for an artifact the worker did not upload. */
+export function skippedLine(file: string, reason: string): string {
+  const why =
+    reason === 'too_large'
+      ? 'it is larger than 50 MB'
+      : reason === 'no_api'
+        ? 'this worker has no API URL or token'
+        : 'the upload failed';
+  return `artifact ${file} not uploaded: ${why}`;
+}
+
+export function nextState(
+  result: { exitCode: number | null; timedOut: boolean; cancelled: boolean },
+  cancelRequested: boolean,
+): { state: JobState; error: string | null } {
+  if (cancelRequested || result.cancelled) return { state: 'cancelled', error: 'cancelled' };
+  if (result.timedOut) return { state: 'timed_out', error: 'timeout' };
+  if (result.exitCode === 0) return { state: 'succeeded', error: null };
+  return { state: 'failed', error: `exit ${result.exitCode ?? 'null'}` };
+}

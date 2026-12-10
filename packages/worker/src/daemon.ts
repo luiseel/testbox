@@ -15,13 +15,14 @@ import {
   writeRetention,
   type JobEvent,
   type JobRecord,
-  type JobState,
 } from '@testbox/shared';
 import { collectArtifacts } from './artifacts';
 import { buildJobEnv, secretsFromEnv } from './env';
 import { processStillOwnsJob, runCommand, killProcessGroup } from './executor';
 import { hasMiseConfig, miseEnv, miseExecArgv } from './mise';
 import { probeRuntime } from './probe';
+import { ARTIFACT_MAX_BYTES, nextState, skippedLine } from './job-result';
+import { SessionRunner } from './session-runner';
 import { uploadArtifacts } from './upload';
 
 export interface DaemonOptions {
@@ -38,6 +39,10 @@ export interface DaemonOptions {
   heartbeatTtlMs?: number;
   pollMs?: number;
   graceMs?: number;
+  /** How long a session teardown command can run. */
+  teardownTimeoutMs?: number;
+  /** How often the session runner looks at its sessions when no event comes. */
+  sessionPollMs?: number;
   retentionMs?: number;
   apiUrl?: string;
   workerToken?: string;
@@ -48,6 +53,7 @@ export interface DaemonOptions {
 
 export class Daemon {
   readonly store: JobStore;
+  readonly sessions: SessionRunner;
   private readonly redis: IORedis;
   private sub: IORedis | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
@@ -56,18 +62,34 @@ export class Daemon {
   private pumpPromise: Promise<void> | null = null;
   private wake: (() => void) | null = null;
   private inflight = 0;
-  private readonly aborts = new Map<string, AbortController>();
+  /** Running jobs by id, the jobs of sessions too: a cancel event aborts the one with its id. */
+  readonly aborts = new Map<string, AbortController>();
   private readonly renewals = new Map<string, () => void>();
   private readonly running = new Set<Promise<void>>();
-  private readonly env: NodeJS.ProcessEnv;
+  readonly env: NodeJS.ProcessEnv;
   private lastRedisError = '';
   private lastRedisErrorAt = 0;
 
-  constructor(private readonly opts: DaemonOptions) {
+  constructor(readonly opts: DaemonOptions) {
     this.redis = new IORedis(opts.redisUrl, { maxRetriesPerRequest: null });
     this.redis.on('error', (err: Error) => this.redisError(err));
     this.store = new JobStore(this.redis, opts.keyPrefix);
     this.env = opts.env ?? process.env;
+    this.sessions = new SessionRunner(this);
+  }
+
+  get graceMs(): number {
+    return this.opts.graceMs ?? 2_000;
+  }
+
+  /** A session holds one slot for its life, so the pump does not give that slot to a job. */
+  holdSlot(): void {
+    this.inflight += 1;
+  }
+
+  releaseSlot(): void {
+    this.inflight -= 1;
+    this.wake?.();
   }
 
   get leaseMs(): number {
@@ -101,6 +123,9 @@ export class Daemon {
   async startProcessing(): Promise<void> {
     if (this.processing) return;
     this.processing = true;
+    // Sessions of an earlier process of this worker end first (teardown), before any slot is given.
+    await this.sessions.reap();
+    this.sessions.start();
     this.pumpPromise = this.pump();
   }
 
@@ -108,6 +133,8 @@ export class Daemon {
   simulateCrash(): void {
     for (const stop of this.renewals.values()) stop();
     this.renewals.clear();
+    // The session processes stay, as after a real crash: the reaper of the next start must stop them.
+    this.sessions.crash(false);
   }
 
   async reapOrphans(): Promise<void> {
@@ -132,6 +159,8 @@ export class Daemon {
   async handleJob(jobId: string): Promise<void> {
     const existing = await this.store.getJob(jobId);
     if (!existing || existing.state !== 'queued') return;
+    // A job of a session runs in the slot of its session, through the session runner.
+    if (existing.sessionId) return;
     const worker = await this.store.getWorker(this.opts.workerId);
     if (worker && existing.requires.some((label) => !worker.labels.includes(label))) return;
     if (existing.targetWorkerId && existing.targetWorkerId !== this.opts.workerId) return;
@@ -154,8 +183,11 @@ export class Daemon {
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
     for (const stopRenew of this.renewals.values()) stopRenew();
     this.renewals.clear();
+    // No teardown here: the service manager can kill this process at any time. The next start runs it.
+    this.sessions.crash();
     for (const abort of this.aborts.values()) abort.abort('shutdown');
     if (this.pumpPromise) await this.pumpPromise;
+    await this.sessions.drain();
     await Promise.allSettled(this.running);
     if (this.sub) await this.sub.quit();
     this.sub = null;
@@ -277,7 +309,7 @@ export class Daemon {
     }
   }
 
-  private jobEnv(jobId: string, mise: boolean): NodeJS.ProcessEnv {
+  jobEnv(jobId: string, mise: boolean): NodeJS.ProcessEnv {
     const env = buildJobEnv(this.env, [], jobId);
     return mise ? miseEnv(env, this.opts.dataDir) : env;
   }
@@ -288,7 +320,11 @@ export class Daemon {
     if (actual !== job.snapshotDigest) {
       throw new Error('snapshot digest mismatch');
     }
-    const cwd = jobCwd(this.opts.dataDir, job);
+    return this.prepareTree(job, jobCwd(this.opts.dataDir, job));
+  }
+
+  /** mise tools and `node_modules` for a tree, with the log in `job`. A session tree uses it too. */
+  async prepareTree(job: JobRecord, cwd: string): Promise<{ mise: boolean }> {
     const mise = await this.useMise(job, cwd);
     if (mise) await this.miseInstall(job, cwd);
     const fingerprint = await fingerprintFromDirectory(cwd, await probeRuntime());
@@ -317,7 +353,7 @@ export class Daemon {
   }
 
   /** Use mise only when the snapshot has a mise config and this worker has mise on `PATH`. */
-  private async useMise(job: JobRecord, cwd: string): Promise<boolean> {
+  async useMise(job: JobRecord, cwd: string): Promise<boolean> {
     if (!(await hasMiseConfig(cwd))) return false;
     if (this.opts.labels.includes('mise')) return true;
     await this.noteLog(job.id, 'stderr', 'mise config found, but this worker has no mise; using worker tools');
@@ -347,7 +383,8 @@ export class Daemon {
   private async collect(job: JobRecord): Promise<void> {
     if (!this.opts.apiUrl || !this.opts.workerToken || job.artifactGlobs.length === 0) return;
     const cwd = jobCwd(this.opts.dataDir, job);
-    const files = await collectArtifacts(cwd, job.artifactGlobs, 50 * 1024 * 1024);
+    const { files, skipped } = await collectArtifacts(cwd, job.artifactGlobs, ARTIFACT_MAX_BYTES);
+    for (const file of skipped) await this.noteLog(job.id, 'stderr', skippedLine(file.path, file.reason));
     await uploadArtifacts({
       apiUrl: this.opts.apiUrl,
       token: this.opts.workerToken,
@@ -357,7 +394,7 @@ export class Daemon {
   }
 
   /** Writes log lines without waiting; `flush` waits for all of them, so a job ends with its full log. */
-  private logWriter(jobId: string): {
+  logWriter(jobId: string): {
     write: (stream: 'stdout' | 'stderr', text: string) => void;
     flush: () => Promise<void>;
   } {
@@ -377,7 +414,7 @@ export class Daemon {
     };
   }
 
-  private async noteLog(jobId: string, stream: 'stdout' | 'stderr', text: string): Promise<void> {
+  async noteLog(jobId: string, stream: 'stdout' | 'stderr', text: string): Promise<void> {
     await this.store.appendLog(jobId, stream, text);
     const dir = path.join(this.opts.dataDir, 'logs', jobId);
     await mkdir(dir, { recursive: true });
@@ -432,6 +469,10 @@ export class Daemon {
       }
       if (event.type === 'state' && event.state === 'queued') {
         this.wake?.();
+        this.sessions.wake();
+      }
+      if (event.type === 'session' && event.workerId === this.opts.workerId) {
+        this.sessions.wake();
       }
     });
   }
@@ -458,16 +499,6 @@ export class Daemon {
   }
 }
 
-function nextState(
-  result: { exitCode: number | null; timedOut: boolean; cancelled: boolean },
-  cancelRequested: boolean,
-): { state: JobState; error: string | null } {
-  if (cancelRequested || result.cancelled) return { state: 'cancelled', error: 'cancelled' };
-  if (result.timedOut) return { state: 'timed_out', error: 'timeout' };
-  if (result.exitCode === 0) return { state: 'succeeded', error: null };
-  return { state: 'failed', error: `exit ${result.exitCode ?? 'null'}` };
-}
-
 export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
   const daemon = new Daemon(opts);
   await daemon.start();
@@ -476,7 +507,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
 
 /** The job shell under `mise exec`, with the job marker as `$0` like the plain path. */
 /** Where the job runs: the snapshot root, or its main tree when the snapshot has links. */
-function jobCwd(dataDir: string, job: JobRecord): string {
+export function jobCwd(dataDir: string, job: JobRecord): string {
   return resolveInside(dataDir, path.posix.join(job.snapshotRelPath, job.snapshotWorkDir ?? ''));
 }
 

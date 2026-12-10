@@ -9,6 +9,7 @@ import {
   isTerminal,
   JobStore,
   labelsSatisfy,
+  listLiveSessions,
   queueKeyFor,
   snapshotRel,
   stableStringify,
@@ -203,7 +204,7 @@ export class JobsService {
     const affinity = input.workspaceId ? await this.store.getWorkspaceAffinity(input.workspaceId) : null;
     const chosen = chooseSyncTarget(
       { requires },
-      toPlacementWorkers(workers, jobs),
+      toPlacementWorkers(workers, jobs, await listLiveSessions(this.store)),
       affinity,
       now,
       this.options.heartbeatTtlMs,
@@ -242,8 +243,42 @@ export class JobsService {
     },
     source: JobSource | null,
   ): Promise<{ job: JobRecord; superseded: string[] }> {
+    const job = this.buildJob(ownerId, workspaceId, snapshot, body, source);
+    const created = await this.store.createJob(job);
+    for (const id of created.superseded) {
+      try {
+        await this.queue.remove(id);
+      } catch {
+        // the worker may already have claimed it; the state machine blocks re-execution
+      }
+    }
+    await this.store.audit({ at: job.createdAt, actorId: ownerId, action: 'job.create', subject: job.id });
+    return created;
+  }
+
+  /**
+   * A new queued job. A job of a session passes `session`: it then has no profile and no queue key,
+   * so it never supersedes a queued job and never counts in the typical duration of a profile.
+   */
+  buildJob(
+    ownerId: string,
+    workspaceId: string,
+    snapshot: SnapshotRecord,
+    body: {
+      command: string;
+      profile: string | null;
+      artifactGlobs: string[];
+      requires: string[];
+      targetWorkerId: string | null;
+      priority: number;
+      timeoutMs: number;
+    },
+    source: JobSource | null,
+    session?: { sessionId: string; sessionSync: boolean; sessionBackground: string | null },
+  ): JobRecord {
     const now = Date.now();
-    const job: JobRecord = {
+    const profile = session ? null : body.profile;
+    return {
       id: createId('job'),
       workspaceId,
       snapshotId: snapshot.id,
@@ -252,7 +287,7 @@ export class JobsService {
       snapshotWorkDir: snapshot.workDir ?? null,
       ownerId,
       command: body.command,
-      profile: body.profile,
+      profile,
       artifactGlobs: body.artifactGlobs,
       requires: body.requires,
       targetWorkerId: body.targetWorkerId,
@@ -272,17 +307,11 @@ export class JobsService {
       leaseExpiresAt: null,
       pgid: null,
       retentionUntil: now + this.options.retentionMs,
-      queueKey: body.profile ? queueKeyFor(this.store.prefix, workspaceId, body.profile) : '',
+      queueKey: profile ? queueKeyFor(this.store.prefix, workspaceId, profile) : '',
+      sessionId: session?.sessionId ?? null,
+      sessionSync: session?.sessionSync ?? false,
+      sessionBackground: session?.sessionBackground ?? null,
+      skipped: [],
     };
-    const created = await this.store.createJob(job);
-    for (const id of created.superseded) {
-      try {
-        await this.queue.remove(id);
-      } catch {
-        // the worker may already have claimed it; the state machine blocks re-execution
-      }
-    }
-    await this.store.audit({ at: now, actorId: ownerId, action: 'job.create', subject: job.id });
-    return created;
   }
 }
