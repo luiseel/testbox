@@ -66,6 +66,17 @@ These steps need a person at the Mac (or Screen Sharing). The command tells you 
 - **Xcode**, for iOS jobs: install it from the App Store, open it once, and accept the license (`sudo xcodebuild -license accept`). Without Xcode, the worker runs but does not get the `xcode` labels.
 - **Local Network permission.** macOS blocks the worker from the LAN until you allow it. When `add-worker` says that it waits for this, click **Allow** for "node" on the Mac's screen. If you missed the dialog, open **System Settings → Privacy & Security → Local Network** and turn on **node**. `add-worker` continues by itself when the worker connects. macOS can ask again after the worker's Node version changes.
 
+### Tools for sessions
+
+A session profile runs its own tools in `setup`, the execs, and `teardown` (for example a simulator pool, `idb`, or a database). Testbox does not know these tools. For each one:
+
+- **Put it on the job `PATH`.** Jobs get the `PATH` of the LaunchAgent or systemd unit: `~/testbox/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, and the system folders. A tool in `~/.local/bin` is not found. Link it into `~/testbox/bin`. A label from `--labels` does not prove that a job can find the tool; the labels `pnpm`, `mise`, `xcodegen`, and `docker` are found with a login shell, which can have a longer `PATH` than a job.
+- **Set it up once, as the worker user.** State that all sessions share (a pool, a config file) is set up by the operator, not by a session `setup`. Settings in the unit's environment do not reach jobs: the job environment is an allowlist. Use the tool's default config location.
+- **Name the holder.** A tool that names its holder by the current folder or git root gives each command of one session a different name (the tree has no `.git`). In `setup`, write an explicit name to the session env, for example `echo "TOOL_AGENT=testbox-$TESTBOX_SESSION_ID" >> "$TESTBOX_SESSION_ENV"`, so each exec and the teardown use the same name.
+- **Leases.** When the tool's lease is shorter than the session's `maxLife`, the execs must renew it.
+- **Pool size.** When the tool has its own pool, keep `--capacity` at or below the pool size, and give the wait in `setup` a time limit below 30 minutes (the setup timeout).
+- **Data between users.** Data that a tool keeps between holders (for example a device that stays booted) is visible to the next session, also of another user. Reset it in `setup`.
+
 ### Linux workers
 
 The worker is a systemd user unit. `add-worker` turns on *linger* for the account, so the worker keeps running after you log out. If it cannot, it prints a warning: run `sudo loginctl enable-linger <user>` once.

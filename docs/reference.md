@@ -17,12 +17,19 @@ Run `testbox <command> --help` for every option.
 | `start` | Creates the workspace and starts the Mutagen sync. You can run it again: it reuses the workspace and its live sessions. `verify` and `run` do this themselves when the checkout has no workspace yet, so `start` is optional. |
 | `verify <profile>` | Flush, snapshot, queue, and stream the profile's command. The log is also written to `.testbox/logs/<job-id>.log`. |
 | `run "<command>" [--profile NAME]` | The same, for any command. With `--profile`, the job also gets that profile's `requires`, `artifacts`, and `links`, so it runs on the same kind of worker (for example one test of an iOS profile). An unknown profile exits 2. The command does not change: write the setup the profile needs into it. The job counts as a job of that profile, so it replaces a queued `verify NAME` of the same workspace (see [Scheduling](#scheduling)). |
-| `status <job-id>`, `logs <job-id> [--follow]`, `cancel <job-id>` | One job. |
+| `status <job-id>`, `logs <job-id> [--follow]`, `cancel <job-id>` | One job. For a job of a session (setup, exec, teardown), the exit is the same as for `exec`: 22 with `reason` when its session ended it, 10 for a failed sync. |
 | `artifacts <job-id>` | Downloads the job's artifacts into `./.testbox/<job-id>/`. |
 | `stop` | Stops the sync and deletes the workspace. |
+| `session start --profile NAME` | Syncs and snapshots this checkout (and its links), takes a slot of a worker with the profile's labels, moves the snapshot into a session folder there, and runs the profile's `setup`. The session keeps the slot and the folder until it ends. The summary has `sessionId`. The setup log is written to `.testbox/logs/<job-id>.log`. A failed setup exits 1 with its `exitCode`. When the worker has no free slot, it exits 11 with the hint `all slots are in use: wait, or see testbox workers` and `canStartNow: false`; the session does not wait. |
+| `exec <session-id> [flags] -- <command>` | Runs a command in the folder of the session. Foreground execs run one at a time, first in, first out; files stay between execs. One word after `--` is a shell line as it is (`-- "make && make test"`); more words are one command, each word quoted. `--json` after `--` is a word of the command. The exit codes are those of a job, plus 22 when the session is gone. |
+| `session status <session-id>` | The state of the session, its times, and its background execs. |
+| `session stop <session-id>` | Ends the session, streams the log of its teardown (also to `.testbox/logs/<job-id>.log`), and waits for the final state (at most 5 minutes). A session that already ended exits 0 with its state. |
+| `session logs <session-id> <name> [--follow]` | The log of the background exec `<name>`. An unknown name exits 2. |
 | `prune [--dry-run]` | Terminates the stale syncs on this machine. Live syncs stay. It does not use the API. With `--dry-run`, it only prints them. |
 
-Flags for `verify` and `run`: `--detach` (submit and return the job id), `--timeout <seconds>` (default 1800), `--priority <n>`, `--workspace <id>`, `--direct` (see [Without a control plane](#without-a-control-plane)), `--ssh-host <host>`, `--quiet` (do not print the log; the file is still written), `--link <name>=<path>` (where the checkout of a link is; repeatable; a relative path is relative to the current directory; with `verify` or `run --profile` the profile must have that link; with `run` without `--profile`, the `--link` flags are the links), `--json` (see [Output with --json](#output-with---json)). `start` takes the same flags, except `--link`. Ctrl-C on a terminal asks whether to cancel or detach; without a terminal it cancels. SIGTERM and SIGHUP detach: the job continues on the worker, and the CLI prints the `detached` summary and exits 0. This is for a tool that kills the CLI at a time limit. A second SIGTERM ends the CLI at once. During the submit (sync, snapshot, queue), the signal is kept: the submit finishes, then the CLI prints the `detached` summary instead of following. This applies to jobs on the control plane; with `--direct` there is no job to detach from, and the signal ends the CLI and its command.
+Flags for `verify` and `run`: `--detach` (submit and return the job id), `--timeout <seconds>` (default 1800), `--priority <n>`, `--workspace <id>`, `--direct` (see [Without a control plane](#without-a-control-plane)), `--ssh-host <host>`, `--quiet` (do not print the log; the file is still written), `--link <name>=<path>` (where the checkout of a link is; repeatable; a relative path is relative to the current directory; with `verify` or `run --profile` the profile must have that link; with `run` without `--profile`, the `--link` flags are the links), `--json` (see [Output with --json](#output-with---json)). `start` takes the same flags, except `--link`.
+
+Flags for `session start`: `--profile <name>` (required), `--idle-timeout <seconds>` and `--max-life <seconds>` (they override `idleTimeout` and `maxLife` of the profile; the API accepts 60 s to 1 h idle and 5 min to 24 h life), `--link`, `--ssh-host`, `--quiet`, `--json`. Flags for `exec`: `--sync` (snapshot this checkout and apply it to the session before the command; run it in the checkout that started the session, with the same links and `ignore` lists as at `session start`, else exit 2), `--pull <glob>` (repeatable; download the matching files of the session folder into `./.testbox/<session-id>/` after the command), `--timeout <seconds>` (default 1800), `--background --name <name>` (start a process that runs until it exits or the session ends; the CLI returns when it runs; no `--sync` or `--pull` with it, else exit 2), `--link`, `--ssh-host`, `--quiet`, `--json`. SIGTERM and SIGHUP detach from an exec as from a job. See [On the worker, for each session](#on-the-worker-for-each-session). Ctrl-C on a terminal asks whether to cancel or detach; without a terminal it cancels. SIGTERM and SIGHUP detach: the job continues on the worker, and the CLI prints the `detached` summary and exits 0. This is for a tool that kills the CLI at a time limit. A second SIGTERM ends the CLI at once. During the submit (sync, snapshot, queue), the signal is kept: the submit finishes, then the CLI prints the `detached` summary instead of following. This applies to jobs on the control plane; with `--direct` there is no job to detach from, and the signal ends the CLI and its command.
 
 ### Admin
 
@@ -49,6 +56,7 @@ Admin exit codes: 2 when the address is missing (pass `--address <LAN IP>`) or t
 | 13 | cancelled |
 | 20 | auth (the API answers 401 or 403) |
 | 21 | the API does not answer: no route to it, nothing listens, a timeout, or the connection dropped. `doctor` exits 21 too when its API check fails. |
+| 22 | the session is gone: no session has that id (`reason: not_found`), it ended after its idle time, its max life, or a lost worker (`expired`), or it was stopped or its setup failed (`stopped`). The summary has `reason`. Start a new session. |
 
 ## Output with --json
 
@@ -58,14 +66,15 @@ Every command accepts `--json`. It writes NDJSON to stdout, one event per line, 
 | --- | --- | --- |
 | `info`, `error` | `line` | A note, or an error that is not the end (for example a Mutagen resume that failed). |
 | `source` | `path`, `branch`, `commit`, `dirty`, `links[]` (`name`, `path`, `branch`, `commit`, `dirty`) | Which checkout `verify` or `run` snapshotted, and each linked checkout. `branch`, `commit`, and `dirty` are missing when git fails. `links` is missing when the job has no links. |
-| `status` | `state`, `jobId` | Each state change: `queued`, `assigned`, `running`. |
+| `status` | `state`, `jobId`, and `sessionId` for an exec | Each state change: `queued`, `assigned`, `running`. |
 | `log` | `stream` (`stdout` or `stderr`), `line` | One line of the job log. Not printed with `--quiet`. |
 | `check` | `ok`, `label`, `fix` | One `doctor` check. |
-| `profiles` | `file`, `project`, `profiles[]` (`name`, `command`, `requires`, `artifacts`, `links`) | The `profiles` command. |
-| `workers` | `workers[]` (`id`, `labels`, `healthy`, `capacity`, `active`, `waiting`, `freeSlots`) | The `workers` command. `active` counts assigned and running jobs. `waiting` counts queued jobs pinned to the worker. `freeSlots` is `capacity - active - waiting`, never below 0. A down worker can still show free slots: read `healthy` too. The last three are `null` when the API is older than the CLI. |
+| `profiles` | `file`, `project`, `profiles[]` (`name`, `command`, `setup`, `teardown`, `requires`, `artifacts`, `links`) | The `profiles` command. `command` is `null` for a profile that is only for sessions; `setup` and `teardown` are `null` when the profile has none. |
+| `session` | `sessionId`, `state`, `workerId` | `session start`, when the API made the session. |
+| `workers` | `workers[]` (`id`, `labels`, `healthy`, `capacity`, `active`, `waiting`, `freeSlots`) | The `workers` command. `active` counts assigned and running jobs, and live sessions (each uses one slot; its execs do not count). `waiting` counts queued jobs pinned to the worker. `freeSlots` is `capacity - active - waiting`, never below 0. A down worker can still show free slots: read `healthy` too. The last three are `null` when the API is older than the CLI. |
 | `prune` | `name`, `root`, `reason`, `dryRun`, `ok`, `error` | One sync the `prune` command terminated (or would). |
 | `user` | `name`, `apiUrl`, `token` | `admin add-user`. |
-| `summary` | `exit`, `hint`, `exitCode`, `state` (a job state, `error`, or `detached`), `jobId`, `error`, `logFile`, and per command: `ok`, `source` (`status`), `failed` (`doctor`, `prune`), `count` and `dryRun` (`prune`), `file` and `profiles` (`init`), `canStartNow` and `typicalDurationMs` (`workers --profile`) | The last line. |
+| `summary` | `exit`, `hint`, `exitCode`, `state` (a job state, `error`, or `detached`), `jobId`, `error`, `logFile`, and per command: `ok`, `source` (`status`), `failed` (`doctor`, `prune`), `count` and `dryRun` (`prune`), `file` and `profiles` (`init`), `canStartNow` and `typicalDurationMs` (`workers --profile`); for session commands: `sessionId`, `workerId`, `snapshot` (the snapshot in the session folder), `syncedAt`, `idleExpiresAt` (`null` while an exec is queued or runs), `expiresAt`, `reason` (`not_found`, `expired`, or `stopped`, when the session is gone), `background[]` (`name`, `jobId`, `state`; `session status`); for `exec`: `waitedMs` (the time in the queue of the session), `synced` (this exec applied a snapshot), `files[]` (`path`, `local`: the pulled files), `skipped[]` (`path`, `reason`: `too_large`, `no_api`, or `upload_failed`), and `name` (a background exec, `state` `background`) | The last line. |
 
 In the summary, `exit` is the status of the CLI, the same as `$?`, and `exitCode` is the status of the command on the worker (`null` when it did not run). `hint` is present when `exit` is not 0, and on a `detached` summary; it says what to do, in one line. `logFile` is the local copy of the job log next to `testbox.yml`: `.testbox/logs/<job-id>.log`, or `.testbox/logs/run_<id>.log` with `--direct` (no job exists there). `logs --follow` writes it too when it runs inside a repo with `testbox.yml`. A `state` of `error` means the command stopped before a job existed; `error` has the message. For exit 21, `error` names the API address and the reason: `cannot reach the API at http://<ip>:3000: ECONNREFUSED`. A `state` of `detached` (exit 0, `exitCode` `null`) means the CLI stopped following a job that still runs: after `--detach`, SIGTERM, SIGHUP, or "detach" at the Ctrl-C prompt. Its `hint` is `the job continues on the worker: testbox logs <job-id> --follow, or testbox status <job-id>`. After `--detach` there is no `logFile`; `logs --follow` writes it. A log file that cannot be written does not fail the job: an `info` event says why, and the summary has no `logFile`.
 
@@ -87,9 +96,15 @@ profiles:
     command: cd ios && xcodebuild test -scheme App
     requires: [macos, xcode]
     links: [api]                # other checkouts; each lands next to this tree on the worker
+  drive:                        # a profile for sessions: no command
+    requires: [macos, xcode]
+    setup: ./scripts/session-up.sh      # runs when a session starts; can write KEY=value lines to $TESTBOX_SESSION_ENV
+    teardown: ./scripts/session-down.sh # runs when the session ends: stop, expiry, or a worker restart
+    idleTimeout: 600            # seconds without an exec before the session ends (default 600)
+    maxLife: 7200               # seconds the session can live (default 7200)
 ```
 
-The CLI finds `testbox.yml` in the current directory or a parent. It ignores unknown keys.
+The CLI finds `testbox.yml` in the current directory or a parent. It ignores unknown keys. A profile needs `command` (for `verify`), `setup` (for `testbox session start`), or both; a profile with neither is invalid (exit 2). `verify` of a profile without `command` exits 2.
 
 `links` names other checkouts that the job sees as sibling folders, uncommitted changes included. Use it when the build reads a path outside the repo, for example a local Swift package at `../api/client/swift-client`. A link name has the same rules as `project`, and it cannot be the project name. A profile has at most 20 links. For link `api`, the CLI looks for the checkout in this order:
 
@@ -124,6 +139,8 @@ A worker is healthy while its heartbeat is newer than 15 s (`TESTBOX_HEARTBEAT_T
 - has every required label
 - has a free slot (`TESTBOX_CAPACITY`, default 1)
 
+A live session uses one slot of its worker from `session start` until it ends; its execs run in that slot. With `TESTBOX_CAPACITY=1`, a session blocks every job on that worker, also `verify` of its owner. `session start` does not wait for a slot: it exits 11.
+
 When several workers qualify, the one that last ran this workspace wins while it has a free slot. Its caches are warm. Otherwise the worker with the most free slots wins. Queued jobs that wait for a worker use its slots. On a tie, the worker that was idle longest wins. Thus equal workers take turns. Higher priority runs first; equal priority is first in, first out.
 
 Before it submits, `verify` asks the API for a worker. If no healthy worker has the labels, the submit fails at once (exit 11). When the warm worker is full, the tree syncs to the worker with the most free slots. When they have the same number, the warm worker is used. After the submit, the job is pinned to that worker; when the worker is busy, the job waits.
@@ -154,7 +171,20 @@ Workspaces from before this layout use `~/testbox/workspaces/<user>/<project>`. 
 
 The job's environment has only `PATH`, `HOME`, `LANG`, `TERM`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `NODE_OPTIONS`, `PNPM_HOME`, `DEVELOPER_DIR`, `SSH_AUTH_SOCK`, `XPC_SERVICE_NAME`, `DISPLAY`, and `TESTBOX_JOB_ID`, plus `MISE_YES` and `MISE_TRUSTED_CONFIG_PATHS` when step 3 ran. The log masks the worker token, the bootstrap token, the Redis password, `Bearer …` values, and `token=`, `password=`, `secret=`, `api_key=`, `authorization=` values.
 
-The API deletes job records, logs, and artifacts on the control plane after 7 days. Workers do not delete their snapshots (`~/testbox/snapshots`) or job logs (`~/testbox/logs`) yet. Workspaces and caches are kept.
+## On the worker, for each session
+
+A session holds one slot of its worker from `session start` until it ends. Its setup, its execs, and its teardown are jobs (each has an id, a log, and artifacts), but they run in the slot of the session, not through the queue.
+
+1. **Start.** The worker checks the digest of the snapshot, moves it to `~/testbox/sessions/<session id>/tree`, installs mise tools and `node_modules` as for a job, then runs `setup`. When `setup` fails, the session ends as `failed` (`reason: stopped`, `error: setup failed`), after its teardown.
+2. **Execs.** Foreground execs run one at a time, first in, first out, in the tree (in its main folder when the profile has links). Files stay between execs. Background execs (`--background --name N`) start at once, at most 8 for each session; they run until they exit or the session ends. Each command gets the job environment above, plus `TESTBOX_SESSION_ID` and `TESTBOX_SESSION_ENV`.
+3. **Session env.** `TESTBOX_SESSION_ENV` is the path of a file outside the tree (mode 0600). A command can append `KEY=value` lines to it; every later command of the session (execs and teardown) gets them, and a later line wins. The worker does not use keys that start with `TESTBOX_` or `MISE_`, `REDIS_URL`, or a line that is not `KEY=value`; the log names such a key, or the line number of a line that is not `KEY=value`, never a value. A file over 64 KiB is not used. The values are not masked in the log: do not print them.
+4. **Sync.** `exec --sync` applies a new snapshot before its command: each tree is copied with `rsync -a -c --delete` and its own `ignore` list. The paths in `ignore` stay as they are (build output, caches); a file that a command made outside `ignore` is deleted. Put build output folders in `ignore`. Installed `node_modules` always stay; dependencies install again only when a lockfile or the runtime changed. Do not edit files under `node_modules` in a session: they are hard links to a cache that other jobs use. A sync that fails ends the exec with exit 10, and its command does not run. When the files were already copied but the new dependencies did not install, the session also ends (`error: sync failed`): later execs exit 22, so none runs on a broken tree.
+5. **Pull.** After the command, the worker uploads the files of `--pull`. A file it does not upload is in `skipped` with a `reason`: `too_large` (over 50 MB), `no_api` (the worker has no API URL or token), or `upload_failed`. The command's result stays the same. A job (not a session) also logs one line for each such file.
+6. **End.** A session ends on `session stop`, after `idleTimeout` with no foreground exec queued or running, at `maxLife`, or when its worker stops sending its lease. Queued execs end with exit 22; a running exec ends with exit 22. Then the worker runs `teardown` (at most `TESTBOX_TEARDOWN_TIMEOUT_MS`) and deletes the session folder. Teardown is best effort: when the worker process stops (for example `testbox admin upgrade`, or a crash), the session ends, and the worker runs the teardown when it starts again.
+
+A session uses a slot, so with `TESTBOX_CAPACITY=1` a session blocks every `verify` on that worker until it ends. Stop a session when you are done.
+
+The API deletes job records, logs, and artifacts on the control plane after 7 days. It deletes a session record after the max life plus 7 days, but keeps it while the worker did not run its teardown yet and is still registered: the worker needs it at its next start. A job of a session whose worker stops sending its lease ends with exit 22 (`reason: expired`), not 12. Workers do not delete their snapshots (`~/testbox/snapshots`) or job logs (`~/testbox/logs`) yet. Workspaces and caches are kept.
 
 ## Settings
 
@@ -183,6 +213,8 @@ The API code also reads `TESTBOX_HEARTBEAT_TTL_MS` (15000), `TESTBOX_SWEEPER_MS`
 | `TESTBOX_LABELS` | extra labels, comma-separated |
 | `TESTBOX_DATA_DIR` | `~/testbox` |
 | `TESTBOX_WORKER_CONFIG` | path to a `worker.yml` (default `~/testbox/worker.yml`; with this variable the file must exist) |
+| `TESTBOX_GRACE_MS` | time between SIGTERM and SIGKILL when a job is cancelled or times out (default 2000) |
+| `TESTBOX_TEARDOWN_TIMEOUT_MS` | how long the teardown of a session can run (default 120000) |
 
 ### Developer (`~/.config/testbox/config.json`)
 

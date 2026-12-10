@@ -322,6 +322,8 @@ describe('exit codes', () => {
     ['TIMEOUT', 400, 12],
     ['CANCELLED', 400, 13],
     ['BAD_REQUEST', 400, 1],
+    ['SESSION_GONE', 410, 22],
+    ['SESSION_GONE', 404, 22],
   ] as const)('an API error with code %j and status %j exits %i', (code, status, exit) => {
     expect(exitCodeForApiError(code, status)).toBe(exit);
   });
@@ -335,6 +337,7 @@ describe('exit codes', () => {
     [ExitCode.Cancelled, 'cancelled'],
     [ExitCode.Auth, 'setup line'],
     [ExitCode.ApiUnreachable, 'testbox doctor'],
+    [ExitCode.SessionGone, 'testbox session start'],
   ])('exit %i has a hint that says what to do', (code, words) => {
     expect(hintForExitCode(code)).toContain(words);
   });

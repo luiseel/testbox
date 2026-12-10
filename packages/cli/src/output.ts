@@ -63,7 +63,11 @@ export class Output {
       this.stdout.write(`${JSON.stringify({ type: 'summary', ...summary, ...(hint ? { hint } : {}) })}\n`);
       return;
     }
-    if (summary.jobId) {
+    if (typeof summary.sessionId === 'string') {
+      const job = summary.jobId ? ` job ${summary.jobId}` : '';
+      this.stdout.write(`session ${summary.sessionId} ${summary.state ?? ''}${job} exit=${summary.exitCode ?? ''}\n`);
+      if (summary.error) this.stderr.write(`${summary.error}\n`);
+    } else if (summary.jobId) {
       this.stdout.write(`job ${summary.jobId} ${summary.state ?? ''} exit=${summary.exitCode ?? ''}\n`);
     } else if (summary.error) {
       this.stderr.write(`${summary.error}\n`);

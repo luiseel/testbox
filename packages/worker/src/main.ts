@@ -61,6 +61,8 @@ async function main(): Promise<void> {
     hostname: os.hostname(),
     capacity: numberFrom(process.env.TESTBOX_CAPACITY, detected.capacity ?? 1),
     sshHost: process.env.TESTBOX_SSH_HOST ?? detected.sshHost ?? null,
+    graceMs: numberFrom(process.env.TESTBOX_GRACE_MS, 2_000),
+    teardownTimeoutMs: numberFrom(process.env.TESTBOX_TEARDOWN_TIMEOUT_MS, 120_000),
     apiUrl: process.env.TESTBOX_API_URL,
     workerToken: process.env.TESTBOX_WORKER_TOKEN,
     processImmediately: true,

@@ -53,6 +53,60 @@ describe('job store', () => {
     }
   });
 
+  it('keeps the session fields of a job, and reads a record stored without them as a normal job', async () => {
+    const { store, client, close } = await openStore();
+    try {
+      const record = baseJob(store.prefix, {
+        // Ended, so only the old record below can be claimed.
+        state: 'succeeded',
+        profile: null,
+        queueKey: '',
+        sessionId: 'sess_aaaaaaaaaaaaaaaaaaaaaaaa',
+        sessionSync: true,
+        sessionBackground: 'api',
+        skipped: [{ path: 'out/big.mov', reason: 'too_large' }],
+      });
+      await store.createJob(record);
+      expect(await store.getJob(record.id)).toMatchObject({
+        sessionId: 'sess_aaaaaaaaaaaaaaaaaaaaaaaa',
+        sessionSync: true,
+        sessionBackground: 'api',
+        skipped: [{ path: 'out/big.mov', reason: 'too_large' }],
+      });
+
+      // A fixture or an old record has none of the fields: it is a normal job, and a worker claims it.
+      const old = baseJob(store.prefix) as Partial<JobRecord>;
+      delete old.sessionId;
+      delete old.sessionSync;
+      delete old.sessionBackground;
+      delete old.skipped;
+      await store.createJob(old as JobRecord);
+      const raw = await client.hgetall(store.k(`job:${old.id}`));
+      expect(raw.sessionId).toBe('');
+      expect(await store.getJob(old.id!)).toMatchObject({
+        sessionId: null,
+        sessionSync: false,
+        sessionBackground: null,
+        skipped: [],
+      });
+      // claimNextJob finds jobs through the owner's job set.
+      await store.createUser({ id: 'usr_test', name: `u_${store.prefix}`, role: 'user', createdAt: Date.now() });
+      await store.upsertWorker({
+        id: 'w1',
+        hostname: 'h',
+        os: 'linux',
+        arch: 'x64',
+        labels: [],
+        capacity: 4,
+        lastSeen: Date.now(),
+        sshHost: null,
+      });
+      expect((await claimNextJob(store, 'w1', Date.now, 60_000, 30_000))?.id).toBe(old.id);
+    } finally {
+      await close();
+    }
+  });
+
   it('times out a lease and does not renew a finished job', async () => {
     const { store, close } = await openStore();
     try {
@@ -346,6 +400,10 @@ function baseJob(prefix: string, patch: Partial<JobRecord> = {}): JobRecord {
     pgid: null,
     retentionUntil: Date.now() + 60_000,
     queueKey: queueKeyFor(prefix, workspaceId, profile),
+    sessionId: null,
+    sessionSync: false,
+    sessionBackground: null,
+    skipped: [],
     ...patch,
   };
 }

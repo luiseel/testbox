@@ -8,6 +8,7 @@ import {
   JOB_SOURCE_MAX_LENGTH,
   JOB_SOURCE_MAX_LINKS,
   JobStore,
+  listLiveSessions,
   medianSucceededDurationMs,
   SAFE_SEGMENT,
   toPlacementWorkers,
@@ -21,7 +22,7 @@ import { EventsHub } from './events.hub';
 import { JobsService } from './jobs.service';
 import { APP_OPTIONS, EVENTS, JOB_STORE, type AppOptions } from './options';
 
-function parse<T>(schema: z.ZodType<T>, value: unknown): T {
+export function parse<T>(schema: z.ZodType<T>, value: unknown): T {
   const result = schema.safeParse(value);
   if (!result.success) {
     throw new AppError(
@@ -41,7 +42,7 @@ const checkoutSourceFields = {
   dirty: z.boolean().optional(),
 };
 
-function publicJob(job: JobRecord): Omit<JobRecord, 'queueKey'> {
+export function publicJob(job: JobRecord): Omit<JobRecord, 'queueKey'> {
   return {
     id: job.id,
     workspaceId: job.workspaceId,
@@ -71,6 +72,10 @@ function publicJob(job: JobRecord): Omit<JobRecord, 'queueKey'> {
     leaseExpiresAt: job.leaseExpiresAt,
     pgid: job.pgid,
     retentionUntil: job.retentionUntil,
+    sessionId: job.sessionId,
+    sessionSync: job.sessionSync,
+    sessionBackground: job.sessionBackground,
+    skipped: job.skipped,
   };
 }
 
@@ -257,7 +262,7 @@ export class JobsController {
       cleanup();
     };
     const unsub = this.hub.subscribe((event) => {
-      if (event.jobId !== id) return;
+      if (event.type === 'session' || event.jobId !== id) return;
       if (event.type === 'log') {
         if (event.offset < cursor) return;
         cursor = event.offset + 1;
@@ -370,7 +375,7 @@ export class WorkersController {
     const now = Date.now();
     const workers = await this.store.listWorkers();
     const jobs = await this.store.listAllJobs();
-    const placement = toPlacementWorkers(workers, jobs);
+    const placement = toPlacementWorkers(workers, jobs, await listLiveSessions(this.store));
     return {
       workers: workers.map((worker, index) => {
         const slots = placement[index];

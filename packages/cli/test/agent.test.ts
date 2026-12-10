@@ -285,6 +285,43 @@ describe('agent-facing cli', () => {
     }
   });
 
+  it('exits 2 for verify of a profile that is only for sessions, and lists its setup and teardown', async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), 'tb-home-'));
+    const project = await mkdtemp(path.join(os.tmpdir(), 'tb-proj-'));
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const seen: string[] = [];
+    try {
+      await loggedIn(home);
+      await writeFile(
+        path.join(project, 'testbox.yml'),
+        'project: demo\nprofiles:\n  drive:\n    setup: ./up.sh\n    teardown: ./down.sh\n',
+      );
+      const code = await runCli(
+        ['verify', 'drive', '--json'],
+        io(home, project, quietRemote, stdout, stderr, fakeApi(seen)),
+      );
+      expect(code).toBe(2);
+      const summary = jsonLines(stdout).at(-1);
+      expect(summary).toMatchObject({ type: 'summary', state: 'error', exit: 2 });
+      expect(summary?.error).toContain('testbox session start --profile drive');
+      expect(seen).toEqual([]);
+
+      stdout.length = 0;
+      expect(await runCli(['profiles', '--json'], io(home, project, quietRemote, stdout, stderr))).toBe(0);
+      expect(jsonLines(stdout)[0]).toMatchObject({
+        type: 'profiles',
+        profiles: [{ name: 'drive', command: null, setup: './up.sh', teardown: './down.sh' }],
+      });
+      stdout.length = 0;
+      expect(await runCli(['profiles'], io(home, project, quietRemote, stdout, stderr))).toBe(0);
+      expect(stdout.join('')).toBe('drive: (sessions only) setup: ./up.sh\n');
+    } finally {
+      await rm(home, { recursive: true, force: true });
+      await rm(project, { recursive: true, force: true });
+    }
+  });
+
   it('init adds .testbox/ to .gitignore once', async () => {
     const repo = await mkdtemp(path.join(os.tmpdir(), 'tb-init-'));
     const out: string[] = [];

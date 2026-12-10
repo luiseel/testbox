@@ -17,6 +17,8 @@ import {
 import { EventsHub } from './events.hub';
 import { AllExceptionsFilter } from './filter';
 import { JobsService } from './jobs.service';
+import { SessionsController } from './sessions.controller';
+import { SessionsService } from './sessions.service';
 import { APP_OPTIONS, EVENTS, JOB_QUEUE, JOB_STORE, type AppOptions } from './options';
 
 class AppLifecycle implements OnModuleInit, OnModuleDestroy {
@@ -51,6 +53,7 @@ export class AppModule {
         JobsController,
         WorkersController,
         AdminController,
+        SessionsController,
       ],
       providers: [
         { provide: APP_OPTIONS, useValue: options },
@@ -76,6 +79,7 @@ export class AppModule {
         },
         AuthService,
         JobsService,
+        SessionsService,
         CleanupService,
         LeaseSweeper,
         { provide: APP_GUARD, useClass: AuthGuard },

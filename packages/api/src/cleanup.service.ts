@@ -1,5 +1,13 @@
 import { Inject, Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
-import { cleanupExpired, isTerminal, JobStore } from '@testbox/shared';
+import {
+  cleanupExpired,
+  deleteSessionData,
+  expireSessionLeases,
+  isFinalSession,
+  isTerminal,
+  JobStore,
+  listAllSessions,
+} from '@testbox/shared';
 import { APP_OPTIONS, JOB_STORE, type AppOptions } from './options';
 
 @Injectable()
@@ -34,6 +42,14 @@ export class CleanupService implements OnModuleInit, OnModuleDestroy {
       await this.store.deleteJobData(job.id);
       removed.removed.push(`redis/${job.id}`);
     }
+    for (const session of await listAllSessions(this.store)) {
+      if (!isFinalSession(session.state) || session.retentionUntil > now) continue;
+      // Not cleaned yet: the worker runs the teardown when it starts again, and needs this record for it.
+      // A worker that is gone for good (no record) never comes back, so its sessions go.
+      if (session.cleanedAt === null && (await this.store.getWorker(session.workerId))) continue;
+      await deleteSessionData(this.store, session.id);
+      removed.removed.push(`redis/${session.id}`);
+    }
     return removed;
   }
 }
@@ -50,6 +66,7 @@ export class LeaseSweeper implements OnModuleInit, OnModuleDestroy {
   onModuleInit(): void {
     this.timer = setInterval(() => {
       void this.store.expireLeases(Date.now()).catch(() => undefined);
+      void expireSessionLeases(this.store, Date.now()).catch(() => undefined);
     }, this.options.sweeperMs);
     this.timer.unref();
   }
