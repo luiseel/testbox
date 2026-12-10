@@ -50,6 +50,8 @@ interface WorkerResult {
   os: 'macos' | 'linux';
   workerId: string;
   xcode: boolean;
+  /** simq is linked into the data dir's bin. Old bootstraps do not send it. */
+  simq?: boolean;
   localNetworkBlocked: boolean;
   node: string;
 }
@@ -208,6 +210,9 @@ export class AdminApp {
       });
       if (result.os === 'macos' && !result.xcode) {
         output.info('no Xcode on this Mac: install it to get the xcode and ios-simulator labels');
+      }
+      if (result.os === 'macos' && result.simq === false) {
+        output.info('simq is not installed on this Mac: see the warning above, then run this command again');
       }
       const worker = await this.waitForWorker(result, Number(flags.wait ?? 600), output);
       if (!worker) {

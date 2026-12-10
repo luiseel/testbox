@@ -50,13 +50,14 @@ It does these steps:
 1. Installs `git`, `curl`, `flock`, and [mise](https://mise.jdx.dev/) when they are missing.
 2. Clones or fast-forwards the repo into `~/testbox/app`, installs Node and pnpm from the repo's `mise.toml`, and builds the worker.
 3. Links `node`, `flock`, and `mise` into `~/testbox/bin`. The service and the snapshot step use those, so no shell profile is needed.
+   On macOS, it also clones [simq](https://github.com/luiseel/simq) into `~/testbox/simq` and links `simq` into `~/testbox/bin`. When Xcode is installed and the Mac has no simq pool (`~/.simq/state.json`), it runs `simq init` (2 build slots, 3 simulators). A second run updates simq and keeps the pool. Change the pool with `simq init --builds <n> --sims <n>` as the worker user.
 4. Installs the service with the control plane's Redis URL, API URL, and worker token: a LaunchAgent on macOS (`~/Library/LaunchAgents/com.testbox.worker.plist`), or a systemd user unit on Linux (`~/.config/systemd/user/testbox-worker.service`). Both files are mode 0600.
 5. Waits for the worker's first heartbeat.
 6. Runs a real job that only this worker can take (it requires the label `worker:<id>`), and prints `testbox ok on <host>`.
 
 Options: `--id <id>` (default `<short hostname>-1`, lower case), `--labels gpu,big-disk` (extra labels), `--capacity <n>` (jobs at the same time, default 1), `--address`, `--ref`, `--git-url`, `--repo-dir`, `--data-dir`, `--wait <seconds>` (for the first heartbeat, default 600), `--no-smoke`. When you are not logged in to this control plane, it skips the test job.
 
-The worker finds its own labels: the OS (`macos` or `linux`), the arch, `node`, `pnpm`, `mise`, `xcodegen`, `docker`, `browser`, `worker:<id>`, and on a Mac `xcode`, `xcode-<version>`, and `ios-simulator` (see [Labels](reference.md#labels)).
+The worker finds its own labels: the OS (`macos` or `linux`), the arch, `node`, `pnpm`, `mise`, `xcodegen`, `simq`, `docker`, `browser`, `worker:<id>`, and on a Mac `xcode`, `xcode-<version>`, and `ios-simulator` (see [Labels](reference.md#labels)).
 
 ### macOS workers
 
@@ -70,7 +71,7 @@ These steps need a person at the Mac (or Screen Sharing). The command tells you 
 
 A session profile runs its own tools in `setup`, the execs, and `teardown` (for example a simulator pool, `idb`, or a database). Testbox does not know these tools. For each one:
 
-- **Put it on the job `PATH`.** Jobs get the `PATH` of the LaunchAgent or systemd unit: `~/testbox/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, and the system folders. A tool in `~/.local/bin` is not found. Link it into `~/testbox/bin`. A label from `--labels` does not prove that a job can find the tool; the labels `pnpm`, `mise`, `xcodegen`, and `docker` are found with a login shell, which can have a longer `PATH` than a job.
+- **Put it on the job `PATH`.** Jobs get the `PATH` of the LaunchAgent or systemd unit: `~/testbox/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, and the system folders. A tool in `~/.local/bin` is not found. Link it into `~/testbox/bin`. A label from `--labels` does not prove that a job can find the tool; the labels `pnpm`, `mise`, `xcodegen`, `simq`, and `docker` are found with a login shell, which can have a longer `PATH` than a job.
 - **Set it up once, as the worker user.** State that all sessions share (a pool, a config file) is set up by the operator, not by a session `setup`. Settings in the unit's environment do not reach jobs: the job environment is an allowlist. Use the tool's default config location.
 - **Name the holder.** A tool that names its holder by the current folder or git root gives each command of one session a different name (the tree has no `.git`). In `setup`, write an explicit name to the session env, for example `echo "TOOL_AGENT=testbox-$TESTBOX_SESSION_ID" >> "$TESTBOX_SESSION_ENV"`, so each exec and the teardown use the same name.
 - **Leases.** When the tool's lease is shorter than the session's `maxLife`, the execs must renew it.

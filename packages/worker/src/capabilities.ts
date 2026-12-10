@@ -35,7 +35,7 @@ export function xcodeLabels(versionLine: string | null): string[] {
 }
 
 /** Commands on the login-shell PATH that become labels with the same name, in this order. */
-export const TOOL_LABELS = ['pnpm', 'mise', 'xcodegen', 'docker'] as const;
+export const TOOL_LABELS = ['pnpm', 'mise', 'xcodegen', 'simq', 'docker'] as const;
 
 export function capabilityLabels(input: {
   platform: string;

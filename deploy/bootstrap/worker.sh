@@ -94,10 +94,39 @@ local_network_blocked() {
   if [ -f "$log_file" ] && tail -n 20 "$log_file" | grep -q EHOSTUNREACH; then printf true; else printf false; fi
 }
 
+# simq queues iOS builds and leases simulators, so jobs on one Mac do not
+# overload it. Clone it next to the app and put it on the job PATH.
+install_simq() {
+  [ "$os" = macos ] || return 0
+  local dir="$data_dir/simq"
+  if [ -d "$dir/.git" ]; then
+    log "update simq"
+    git -C "$dir" pull --quiet --ff-only >&2 || warn "could not update simq in $dir"
+  else
+    log "clone simq into $dir"
+    git clone --quiet --depth 1 "$simq_git_url" "$dir" >&2 || {
+      warn "could not clone $simq_git_url; jobs cannot use simq"
+      return 0
+    }
+  fi
+  mkdir -p "$bin_dir"
+  ln -sfn "$dir/skills/simq/bin/simq" "$bin_dir/simq"
+  # Make the pool one time. A second run keeps the pool the operator tuned.
+  if [ "$xcode" = true ] && [ ! -f "$HOME/.simq/state.json" ]; then
+    log "simq init"
+    "$bin_dir/simq" init >&2 || warn "simq init failed. Run it on this Mac as $(id -un)."
+  fi
+}
+
+simq_git_url="${TB_SIMQ_GIT_URL:-https://github.com/luiseel/simq.git}"
+xcode=false
+if [ "$os" = macos ] && xcodebuild -version >/dev/null 2>&1; then xcode=true; fi
+
 ensure_tools
 sync_repo "$repo"
 build
 link_bin
+install_simq
 worker_id="${TB_WORKER_ID:-}"
 if [ "$TB_MODE" = install ]; then
   install_service
@@ -105,7 +134,7 @@ else
   restart_service
 fi
 
-xcode=false
-if [ "$os" = macos ] && xcodebuild -version >/dev/null 2>&1; then xcode=true; fi
+simq=false
+if [ -x "$bin_dir/simq" ]; then simq=true; fi
 blocked=$(local_network_blocked)
-result "{\"os\":\"$os\",\"workerId\":\"$(json_escape "$worker_id")\",\"xcode\":$xcode,\"localNetworkBlocked\":$blocked,\"node\":\"$(json_escape "$("$bin_dir/node" -v)")\"}"
+result "{\"os\":\"$os\",\"workerId\":\"$(json_escape "$worker_id")\",\"xcode\":$xcode,\"simq\":$simq,\"localNetworkBlocked\":$blocked,\"node\":\"$(json_escape "$("$bin_dir/node" -v)")\"}"

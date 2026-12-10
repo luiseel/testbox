@@ -48,8 +48,8 @@ describe('worker capabilities', () => {
   });
 
   it('labels the tools it finds on PATH, in a fixed order', async () => {
-    const onPath = new Set(['docker', 'xcodegen', 'mise', 'pnpm']);
-    expect(await detectTools(async (name) => onPath.has(name))).toEqual(['pnpm', 'mise', 'xcodegen', 'docker']);
+    const onPath = new Set(['docker', 'simq', 'xcodegen', 'mise', 'pnpm']);
+    expect(await detectTools(async (name) => onPath.has(name))).toEqual(['pnpm', 'mise', 'xcodegen', 'simq', 'docker']);
     expect(await detectTools(async (name) => name === 'docker')).toEqual(['docker']);
     expect(await detectTools(async () => false)).toEqual([]);
   });

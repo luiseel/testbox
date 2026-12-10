@@ -124,7 +124,7 @@ A worker finds these labels itself:
 | --- | --- |
 | `macos` or `linux`, `arm64` or `x64` | always |
 | `node` | always |
-| `pnpm`, `mise`, `xcodegen`, `docker` | when the command is on the login shell's `PATH` |
+| `pnpm`, `mise`, `xcodegen`, `simq`, `docker` | when the command is on the login shell's `PATH` |
 | `browser` | when `google-chrome`, `google-chrome-stable`, `chromium`, `chromium-browser`, `firefox`, or `microsoft-edge` is on the login shell's `PATH` (an app in `/Applications` only is not found) |
 | `xcode`, `xcode-<version>` | when `xcodebuild -version` works |
 | `ios-simulator` | when `xcrun simctl help` works |
