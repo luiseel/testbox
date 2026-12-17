@@ -1,4 +1,4 @@
-import type { JobState } from '@testbox/shared';
+import { isTerminal, type JobRecord, type JobState } from '@testbox/shared';
 
 /** The largest file the worker uploads as an artifact; the API refuses a larger one. */
 export const ARTIFACT_MAX_BYTES = 50 * 1024 * 1024;
@@ -25,4 +25,13 @@ export function nextState(
   if (result.timedOut) return { state: 'timed_out', error: 'timeout' };
   if (result.exitCode === 0) return { state: 'succeeded', error: null };
   return { state: 'failed', error: `exit ${result.exitCode ?? 'null'}` };
+}
+
+/**
+ * Before the artifacts: stop a job whose record says it ended or was cancelled. The cancel event
+ * can be missed (pub/sub reconnect), and the API can end a job whose lease it saw expire.
+ */
+export function stopIfEnded(job: JobRecord | null, abort: AbortController): void {
+  if (!job || isTerminal(job.state)) abort.abort('lease');
+  else if (job.cancelRequested) abort.abort('cancel');
 }

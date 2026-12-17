@@ -36,7 +36,7 @@ async function uploadOne(
   fetchImpl: typeof fetch,
   signal?: AbortSignal,
 ): Promise<void> {
-  const body = await readFile(file.absPath);
+  const body = await readFile(file.absPath, { signal });
   const response = await fetchImpl(`${apiUrl.replace(/\/$/, '')}/v1/jobs/${jobId}/artifacts`, {
     method: 'POST',
     headers: {

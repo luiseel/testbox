@@ -23,7 +23,7 @@ import { buildJobEnv, secretsFromEnv } from './env';
 import { processStillOwnsJob, runCommand, killProcessGroup } from './executor';
 import { hasMiseConfig, miseEnv, miseExecArgv } from './mise';
 import { probeRuntime } from './probe';
-import { ARTIFACT_MAX_BYTES, ARTIFACT_UPLOAD_TIMEOUT_MS, nextState, skippedLine } from './job-result';
+import { ARTIFACT_MAX_BYTES, ARTIFACT_UPLOAD_TIMEOUT_MS, nextState, skippedLine, stopIfEnded } from './job-result';
 import { SessionRunner } from './session-runner';
 import { uploadArtifacts } from './upload';
 
@@ -325,8 +325,7 @@ export class Daemon {
       });
 
       await log.flush();
-      // The cancel event can be missed (pub/sub reconnect); the record is the source of truth.
-      if ((await this.store.getJob(jobId))?.cancelRequested) abort.abort('cancel');
+      stopIfEnded(await this.store.getJob(jobId), abort);
       if (job.artifactGlobs.length > 0)
         await this.uploadJobArtifacts(job, jobCwd(this.opts.dataDir, job), abort.signal);
       const latest = await this.store.getJob(jobId);
@@ -431,45 +430,45 @@ export class Daemon {
    * upload as a whole ends after ARTIFACT_UPLOAD_TIMEOUT_MS. Returns the files not uploaded.
    */
   async uploadJobArtifacts(job: JobRecord, cwd: string, signal: AbortSignal): Promise<SkippedFile[]> {
-    const log = this.logWriter(job.id);
+    // One write at a time (hundreds of files must not open hundreds of descriptors), and none fails the job.
+    const write = (text: string) => this.noteLog(job.id, 'stderr', text).catch(() => undefined);
     const notUploaded: SkippedFile[] = [];
-    const note = (file: SkippedFile) => {
+    const note = async (file: SkippedFile) => {
       notUploaded.push(file);
-      log.write('stderr', skippedLine(file.path, file.reason));
+      await write(skippedLine(file.path, file.reason));
     };
-    const stopped = () => log.write('stderr', `artifacts not uploaded: the job was stopped (${String(signal.reason)})`);
+    const stopped = () => write(`artifacts not uploaded: the job was stopped (${String(signal.reason)})`);
     try {
-      const { files, skipped } = signal.aborted
-        ? { files: [], skipped: [] }
-        : await collectArtifacts(cwd, job.artifactGlobs, ARTIFACT_MAX_BYTES);
+      const deadline = AbortSignal.timeout(ARTIFACT_UPLOAD_TIMEOUT_MS);
+      const stop = AbortSignal.any([signal, deadline]);
+      const { files, skipped } = await collectArtifacts(cwd, job.artifactGlobs, ARTIFACT_MAX_BYTES, stop);
       if (signal.aborted) {
-        stopped();
+        await stopped();
         return notUploaded;
       }
-      skipped.forEach(note);
+      for (const file of skipped) await note(file);
+      if (files.length === 0) return notUploaded;
       const { apiUrl, workerToken } = this.opts;
       if (!apiUrl || !workerToken) {
-        for (const file of files) note({ path: file.relPath, reason: 'no_api' });
+        for (const file of files) await note({ path: file.relPath, reason: 'no_api' });
         return notUploaded;
       }
-      const deadline = AbortSignal.timeout(ARTIFACT_UPLOAD_TIMEOUT_MS);
       const { failed } = await uploadArtifacts({
         apiUrl,
         token: workerToken,
         jobId: job.id,
         files,
         continueOnError: true,
-        signal: AbortSignal.any([signal, deadline]),
+        signal: stop,
       });
-      if (signal.aborted) stopped();
+      if (failed.length === 0) return notUploaded;
+      if (signal.aborted) await stopped();
       else if (deadline.aborted) {
         notUploaded.push(...failed.map((file) => ({ path: file, reason: 'upload_failed' as const })));
-        log.write('stderr', `${failed.length} artifacts not uploaded: the upload took longer than 10 minutes`);
-      } else for (const file of failed) note({ path: file, reason: 'upload_failed' });
+        await write(`${failed.length} artifact(s) not uploaded: the upload took longer than 10 minutes`);
+      } else for (const file of failed) await note({ path: file, reason: 'upload_failed' });
     } catch (err) {
-      log.write('stderr', `artifacts not uploaded: ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      await log.flush();
+      await write(`artifacts not uploaded: ${err instanceof Error ? err.message : String(err)}`);
     }
     return notUploaded;
   }

@@ -8,11 +8,15 @@ export interface ArtifactFile {
   size: number;
 }
 
-/** The files that match `patterns` under `root`, and the matches that are too large to upload. */
+/**
+ * The files that match `patterns` under `root`, and the matches it cannot upload (too large, or
+ * gone or unreadable at `stat`). An aborted `signal` stops the walk.
+ */
 export async function collectArtifacts(
   root: string,
   patterns: readonly string[],
   maxFileBytes: number,
+  signal?: AbortSignal,
 ): Promise<{ files: ArtifactFile[]; skipped: SkippedFile[] }> {
   const found: ArtifactFile[] = [];
   const skipped: SkippedFile[] = [];
@@ -20,7 +24,13 @@ export async function collectArtifacts(
   const rootAbs = path.resolve(root);
 
   async function considerFile(abs: string, rel: string): Promise<void> {
-    const info = await stat(abs);
+    let info;
+    try {
+      info = await stat(abs);
+    } catch {
+      skipped.push({ path: rel, reason: 'upload_failed' });
+      return;
+    }
     if (!info.isFile()) return;
     if (info.size > maxFileBytes) {
       skipped.push({ path: rel, reason: 'too_large' });
@@ -32,6 +42,7 @@ export async function collectArtifacts(
   }
 
   async function walk(dir: string, relDir: string, force: boolean): Promise<void> {
+    if (signal?.aborted) return;
     let entries;
     try {
       entries = await readdir(dir, { withFileTypes: true });

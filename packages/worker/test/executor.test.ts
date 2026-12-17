@@ -254,6 +254,16 @@ describe('artifacts', () => {
     expect(skipped).toEqual([{ path: 'out/big.txt', reason: 'too_large' }]);
     await rm(root, { recursive: true, force: true });
   });
+
+  it('walks nothing once the signal has aborted', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'art-'));
+    await mkdir(path.join(root, 'out'), { recursive: true });
+    await writeFile(path.join(root, 'out', 'a.txt'), 'hi');
+    const { files, skipped } = await collectArtifacts(root, ['out/*'], 1024, AbortSignal.abort());
+    expect(files).toEqual([]);
+    expect(skipped).toEqual([]);
+    await rm(root, { recursive: true, force: true });
+  });
 });
 
 function envWithoutJob(): NodeJS.ProcessEnv {
