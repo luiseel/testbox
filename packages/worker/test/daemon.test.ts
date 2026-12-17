@@ -201,6 +201,25 @@ describe('daemon', () => {
       );
     });
 
+    it('writes the stop summary during shutdown while the read before the upload gets no answer', async () => {
+      const ctx = await boot(api);
+      const job = await queueJob(ctx, { command: 'echo x > out.txt', artifactGlobs: ['out.txt'] });
+      let stopped: Promise<void> | undefined;
+      const stopIfEnded = ctx.daemon.stopIfEnded.bind(ctx.daemon);
+      vi.spyOn(ctx.daemon, 'stopIfEnded').mockImplementation((id, abort) => {
+        vi.spyOn(ctx.daemon.store, 'getJob').mockImplementationOnce(() => new Promise(() => undefined));
+        const read = stopIfEnded(id, abort);
+        stopped = ctx.daemon.stop();
+        return read;
+      });
+      await ctx.daemon.startProcessing();
+      await waitFor(async () => stopped !== undefined);
+      await stopped;
+      expect(await readFile(path.join(ctx.dataDir, 'logs', job.id, 'stderr.log'), 'utf8')).toContain(
+        'artifacts not uploaded: the job was stopped (shutdown)',
+      );
+    });
+
     it('uploads the other files after one fails', async () => {
       const fetchSpy = vi
         .spyOn(globalThis, 'fetch')

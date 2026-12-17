@@ -1,3 +1,4 @@
+import { once } from 'events';
 import { mkdir, appendFile } from 'fs/promises';
 import path from 'path';
 import { setTimeout as delay } from 'timers/promises';
@@ -432,7 +433,12 @@ export class Daemon {
 
   /** Abort a job that ended or was cancelled; a failed read leaves it running (the upload is best effort). */
   async stopIfEnded(jobId: string, abort: AbortController): Promise<void> {
-    const job = await this.store.getJob(jobId).catch(() => undefined);
+    if (abort.signal.aborted) return;
+    // A stop (shutdown, cancel) must not wait on a read that Redis may never answer.
+    const job = await Promise.race([
+      this.store.getJob(jobId).catch(() => undefined),
+      once(abort.signal, 'abort').then(() => undefined),
+    ]);
     if (job !== undefined) stopIfEnded(job, abort);
   }
 

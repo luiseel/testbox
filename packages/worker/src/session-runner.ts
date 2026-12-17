@@ -459,7 +459,8 @@ class SessionRun {
       await log.flush();
       if (job.artifactGlobs.length > 0) {
         await this.daemon.stopIfEnded(job.id, abort);
-        await store.setSkipped(job.id, await this.pull(job, abort.signal));
+        // Best effort, like the upload: a failed write must not fail the command.
+        await store.setSkipped(job.id, await this.pull(job, abort.signal)).catch(() => undefined);
       }
       const latest = await store.getJob(job.id);
       if (!latest || isTerminal(latest.state)) return latest?.state ?? null;
