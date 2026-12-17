@@ -53,6 +53,12 @@ export interface DaemonOptions {
 
 export class Daemon {
   readonly store: JobStore;
+  /**
+   * Heartbeats and lease renewals, on their own connection: a build that prints thousands of lines
+   * queues thousands of log writes on `store`, and a heartbeat stuck behind them misses the lease.
+   */
+  readonly control: JobStore;
+  private readonly controlRedis: IORedis;
   readonly sessions: SessionRunner;
   private readonly redis: IORedis;
   private sub: IORedis | null = null;
@@ -75,6 +81,9 @@ export class Daemon {
     this.redis = new IORedis(opts.redisUrl, { maxRetriesPerRequest: null });
     this.redis.on('error', (err: Error) => this.redisError(err));
     this.store = new JobStore(this.redis, opts.keyPrefix);
+    this.controlRedis = new IORedis(opts.redisUrl, { maxRetriesPerRequest: null });
+    this.controlRedis.on('error', (err: Error) => this.redisError(err));
+    this.control = new JobStore(this.controlRedis, opts.keyPrefix);
     this.env = opts.env ?? process.env;
     this.sessions = new SessionRunner(this);
   }
@@ -199,6 +208,7 @@ export class Daemon {
     if (this.sub) await this.sub.quit();
     this.sub = null;
     await this.redis.quit();
+    await this.controlRedis.quit();
   }
 
   private async pump(): Promise<void> {
@@ -442,17 +452,17 @@ export class Daemon {
   }
 
   private async renew(jobId: string, abort: AbortController): Promise<void> {
-    const renewed = await this.store.renewLease(jobId, this.opts.workerId, Date.now() + this.leaseMs);
+    const renewed = await this.control.renewLease(jobId, this.opts.workerId, Date.now() + this.leaseMs);
     if (!renewed.ok) {
       abort.abort(renewed.state === 'cancelled' ? 'cancel' : 'lease');
       return;
     }
-    const job = await this.store.getJob(jobId);
+    const job = await this.control.getJob(jobId);
     if (job?.cancelRequested) abort.abort('cancel');
   }
 
   private async heartbeatOnce(): Promise<void> {
-    await this.store.upsertWorker({
+    await this.control.upsertWorker({
       id: this.opts.workerId,
       hostname: this.opts.hostname ?? 'localhost',
       os: process.platform,

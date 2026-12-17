@@ -53,6 +53,24 @@ describe('daemon', () => {
     if (exitCode !== undefined) expect(ended.exitCode).toBe(exitCode);
   });
 
+  it('keeps heartbeating and renewing the lease while log writes hold up its main connection', async () => {
+    const ctx = await boot({ heartbeatMs: 100, leaseMs: 600 });
+    const job = await queueJob(ctx, { command: 'sleep 5' });
+    await ctx.daemon.startProcessing();
+    await waitFor(async () => (await ctx.daemon.store.getJob(job.id))?.state === 'running');
+    // A BLPOP on an empty list holds the main connection, as a flood of log writes does.
+    const blocker = `${ctx.prefix}:blocker`;
+    const held = ctx.daemon.store.redis.blpop(blocker, 0);
+    const blockedAt = Date.now();
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    const worker = await ctx.daemon.control.getWorker(ctx.daemon.opts.workerId);
+    const leased = await ctx.daemon.control.getJob(job.id);
+    await ctx.daemon.control.redis.lpush(blocker, 'go');
+    await held;
+    expect(worker?.lastSeen).toBeGreaterThan(blockedAt + 1_000);
+    expect(leased?.leaseExpiresAt).toBeGreaterThan(blockedAt + 1_500);
+  });
+
   it('ends a running job as cancelled when a cancel is requested', async () => {
     const ctx = await boot();
     const job = await queueJob(ctx, { command: 'sleep 10' });
@@ -81,7 +99,7 @@ describe('daemon', () => {
   it('renews the lease while the job runs and stops renewing when it ends', async () => {
     const leaseMs = 300;
     const ctx = await boot({ leaseMs });
-    const renewLease = vi.spyOn(ctx.daemon.store, 'renewLease');
+    const renewLease = vi.spyOn(ctx.daemon.control, 'renewLease');
     const job = await queueJob(ctx, { command: 'sleep 1.2' });
     const run = ctx.daemon.handleJob(job.id);
     await waitFor(async () => (await ctx.daemon.store.getJob(job.id))?.state === 'running');
@@ -98,7 +116,7 @@ describe('daemon', () => {
 
   it('renews the lease as soon as it takes a job, before the first interval', async () => {
     const ctx = await boot({ leaseMs: 60_000 });
-    const renewLease = vi.spyOn(ctx.daemon.store, 'renewLease');
+    const renewLease = vi.spyOn(ctx.daemon.control, 'renewLease');
     const job = await queueJob(ctx, { command: 'sleep 0.3' });
     const run = ctx.daemon.handleJob(job.id);
     await waitFor(async () => renewLease.mock.calls.length > 0, 2_000);
