@@ -1,9 +1,13 @@
 import { claimNextJob, createId, queueKeyFor, type JobRecord, type WorkerRecord } from '../src';
 import { JobStore } from '../src/job-store';
 import IORedis from 'ioredis';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 describe('job store', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('never moves a terminal job back into a runnable state', async () => {
     const { store, close } = await openStore();
     try {
@@ -168,6 +172,25 @@ describe('job store', () => {
       expect((await store.getJob(record.id))?.leaseExpiresAt).toBe(1000);
       expect(await store.renewLease(record.id, 'w1', 9000)).toEqual({ ok: true, state: 'running' });
       expect((await store.getJob(record.id))?.leaseExpiresAt).toBe(9000);
+    } finally {
+      await close();
+    }
+  });
+
+  it('keeps a job whose lease was renewed after the sweep read it', async () => {
+    const { store, close } = await openStore();
+    try {
+      const record = baseJob(store.prefix);
+      await store.createJob(record);
+      await store.transition(record.id, ['queued'], 'assigned', { workerId: 'w1', leaseExpiresAt: 5000 });
+      const listActiveJobs = store.listActiveJobs.bind(store);
+      vi.spyOn(store, 'listActiveJobs').mockImplementation(async () => {
+        const jobs = await listActiveJobs();
+        await store.renewLease(record.id, 'w1', 9000);
+        return jobs;
+      });
+      expect(await store.expireLeases(5000)).toEqual([]);
+      expect((await store.getJob(record.id))?.state).toBe('assigned');
     } finally {
       await close();
     }

@@ -25,6 +25,8 @@ import { ARTIFACT_MAX_BYTES, nextState, skippedLine } from './job-result';
 import { SessionRunner } from './session-runner';
 import { uploadArtifacts } from './upload';
 
+const LOG_WRITE_TIMEOUT_MS = 5 * 60 * 1000;
+
 export interface DaemonOptions {
   redisUrl: string;
   keyPrefix: string;
@@ -54,11 +56,11 @@ export interface DaemonOptions {
 export class Daemon {
   readonly store: JobStore;
   /**
-   * Heartbeats and lease renewals, on their own connection: a build that prints thousands of lines
-   * queues thousands of log writes on `store`, and a heartbeat stuck behind them misses the lease.
+   * Job log writes, on their own connection: a build that prints thousands of lines queues thousands
+   * of them, and a heartbeat or lease renewal stuck behind them misses its deadline.
    */
-  readonly control: JobStore;
-  private readonly controlRedis: IORedis;
+  readonly logs: JobStore;
+  private readonly logsRedis: IORedis;
   readonly sessions: SessionRunner;
   private readonly redis: IORedis;
   private sub: IORedis | null = null;
@@ -81,9 +83,10 @@ export class Daemon {
     this.redis = new IORedis(opts.redisUrl, { maxRetriesPerRequest: null });
     this.redis.on('error', (err: Error) => this.redisError(err));
     this.store = new JobStore(this.redis, opts.keyPrefix);
-    this.controlRedis = new IORedis(opts.redisUrl, { maxRetriesPerRequest: null });
-    this.controlRedis.on('error', (err: Error) => this.redisError(err));
-    this.control = new JobStore(this.controlRedis, opts.keyPrefix);
+    // A backlog drains in seconds; a write that waits 5 minutes is on a dead socket, and failing it lets the job end.
+    this.logsRedis = new IORedis(opts.redisUrl, { maxRetriesPerRequest: null, commandTimeout: LOG_WRITE_TIMEOUT_MS });
+    this.logsRedis.on('error', (err: Error) => this.redisError(err));
+    this.logs = new JobStore(this.logsRedis, opts.keyPrefix);
     this.env = opts.env ?? process.env;
     this.sessions = new SessionRunner(this);
   }
@@ -205,10 +208,9 @@ export class Daemon {
     if (this.pumpPromise) await this.pumpPromise;
     await this.sessions.drain();
     await Promise.allSettled(this.running);
-    if (this.sub) await this.sub.quit();
+    const clients = [this.sub, this.redis, this.logsRedis].filter((client) => client !== null);
     this.sub = null;
-    await this.redis.quit();
-    await this.controlRedis.quit();
+    await Promise.allSettled(clients.map((client) => client.quit()));
   }
 
   private async pump(): Promise<void> {
@@ -261,14 +263,14 @@ export class Daemon {
     if (this.stopping) abort.abort('shutdown');
     const renew = setInterval(
       () => {
-        void this.renew(jobId, abort);
+        void this.renew(jobId, abort).catch(() => undefined);
       },
       Math.max(50, Math.floor(this.leaseMs / 3)),
     );
     const stopRenew = () => clearInterval(renew);
     this.renewals.set(jobId, stopRenew);
     // The claim can end close to its lease on a slow link; do not wait a full interval.
-    void this.renew(jobId, abort);
+    void this.renew(jobId, abort).catch(() => undefined);
 
     try {
       const job = await this.requireJob(jobId);
@@ -436,11 +438,11 @@ export class Daemon {
   }
 
   async noteLog(jobId: string, stream: 'stdout' | 'stderr', text: string): Promise<void> {
-    await this.store.appendLog(jobId, stream, text);
+    await this.logs.appendLog(jobId, stream, text);
     const dir = path.join(this.opts.dataDir, 'logs', jobId);
     await mkdir(dir, { recursive: true });
     await appendFile(path.join(dir, stream === 'stdout' ? 'stdout.log' : 'stderr.log'), `${text}\n`);
-    const job = await this.store.getJob(jobId);
+    const job = await this.logs.getJob(jobId);
     if (job) {
       await writeRetention(
         this.opts.dataDir,
@@ -452,17 +454,17 @@ export class Daemon {
   }
 
   private async renew(jobId: string, abort: AbortController): Promise<void> {
-    const renewed = await this.control.renewLease(jobId, this.opts.workerId, Date.now() + this.leaseMs);
+    const renewed = await this.store.renewLease(jobId, this.opts.workerId, Date.now() + this.leaseMs);
     if (!renewed.ok) {
       abort.abort(renewed.state === 'cancelled' ? 'cancel' : 'lease');
       return;
     }
-    const job = await this.control.getJob(jobId);
+    const job = await this.store.getJob(jobId);
     if (job?.cancelRequested) abort.abort('cancel');
   }
 
   private async heartbeatOnce(): Promise<void> {
-    await this.control.upsertWorker({
+    await this.store.upsertWorker({
       id: this.opts.workerId,
       hostname: this.opts.hostname ?? 'localhost',
       os: process.platform,

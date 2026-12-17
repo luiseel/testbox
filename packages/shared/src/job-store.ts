@@ -37,6 +37,13 @@ end
 if not allowed then
   return {'mismatch', state}
 end
+local leaseBy = ARGV[4 + n * 2]
+if leaseBy and leaseBy ~= '' then
+  local lease = tonumber(redis.call('HGET', key, 'leaseExpiresAt') or '')
+  if lease and lease > tonumber(leaseBy) then
+    return {'alive', state}
+  end
+end
 redis.call('HSET', key, 'state', toState)
 for i = 1, n do
   local field = ARGV[3 + (i - 1) * 2 + 1]
@@ -339,6 +346,8 @@ export class JobStore {
     from: JobState[],
     to: JobState,
     patch: Partial<Record<string, string | number | null>> = {},
+    /** Only if the lease ended by then: a renewal between the read and this call keeps the job. */
+    leaseExpiredBy?: number,
   ): Promise<TransitionResult> {
     const flat: string[] = [];
     for (const [key, value] of Object.entries(patch)) {
@@ -353,6 +362,7 @@ export class JobStore {
       to,
       String(flat.length / 2),
       ...flat,
+      leaseExpiredBy === undefined ? '' : String(leaseExpiredBy),
     )) as [string, string];
     const ok = result[0] === 'ok';
     if (!ok) return { ok: false, reason: result[0] === 'terminal' ? 'terminal' : result[1] || result[0] };
@@ -398,14 +408,20 @@ export class JobStore {
       ) {
         // A job of a session lost its worker, so its session ends too: exit 22, not a timeout of the command.
         const result = job.sessionId
-          ? await this.transition(job.id, ['assigned', 'running'], 'cancelled', {
-              endedAt: now,
-              error: SESSION_JOB_ERRORS.expired,
-            })
-          : await this.transition(job.id, ['assigned', 'running'], 'timed_out', {
-              endedAt: now,
-              error: 'lease_expired',
-            });
+          ? await this.transition(
+              job.id,
+              ['assigned', 'running'],
+              'cancelled',
+              { endedAt: now, error: SESSION_JOB_ERRORS.expired },
+              now,
+            )
+          : await this.transition(
+              job.id,
+              ['assigned', 'running'],
+              'timed_out',
+              { endedAt: now, error: 'lease_expired' },
+              now,
+            );
         if (result.ok) expired.push(job.id);
       }
     }
