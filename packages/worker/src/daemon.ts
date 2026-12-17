@@ -330,9 +330,10 @@ export class Daemon {
       });
 
       await log.flush();
-      stopIfEnded(await this.store.getJob(jobId), abort);
-      if (job.artifactGlobs.length > 0)
+      if (job.artifactGlobs.length > 0) {
+        await this.stopIfEnded(jobId, abort);
         await this.uploadJobArtifacts(job, jobCwd(this.opts.dataDir, job), abort.signal);
+      }
       const latest = await this.store.getJob(jobId);
       if (!latest || isTerminal(latest.state)) return;
       const next = nextState(result, latest.cancelRequested);
@@ -429,6 +430,12 @@ export class Daemon {
     }
   }
 
+  /** Abort a job that ended or was cancelled; a failed read leaves it running (the upload is best effort). */
+  async stopIfEnded(jobId: string, abort: AbortController): Promise<void> {
+    const job = await this.store.getJob(jobId).catch(() => undefined);
+    if (job !== undefined) stopIfEnded(job, abort);
+  }
+
   /**
    * Upload a job's artifacts from `cwd`, best effort: nothing here fails the job. Returns the files
    * not uploaded. A stop (cancel, lost lease, shutdown) or the ARTIFACT_UPLOAD_TIMEOUT_MS deadline
@@ -437,8 +444,7 @@ export class Daemon {
   async uploadJobArtifacts(job: JobRecord, cwd: string, signal: AbortSignal): Promise<SkippedFile[]> {
     // One write at a time (hundreds of files must not open hundreds of descriptors), and none fails the job.
     // A write gives up at `until`: a stuck log connection must not hold a stopped job.
-    const write = (text: string, until: AbortSignal) =>
-      this.noteLog(job.id, 'stderr', text, until).catch(() => undefined);
+    const write = (text: string, until: AbortSignal) => this.noteLog(job.id, 'stderr', text, until).catch(() => false);
     const deadline = AbortSignal.timeout(ARTIFACT_UPLOAD_TIMEOUT_MS);
     const stop = AbortSignal.any([signal, deadline]);
     const notUploaded: SkippedFile[] = [];
@@ -447,22 +453,24 @@ export class Daemon {
       for (const file of files) notUploaded.push(file); // not push(...files): too many arguments for a huge list
       for (const file of files) {
         if (stop.aborted) return true;
-        await write(skippedLine(file.path, file.reason), stop);
+        // A stop that cut this line short also gets the summary.
+        if (!(await write(skippedLine(file.path, file.reason), stop)) && stop.aborted) return true;
       }
       return false;
     };
     // True when the stop or the deadline cut the work short.
     const run = async (): Promise<boolean> => {
       const { files, skipped } = await collectArtifacts(cwd, job.artifactGlobs, ARTIFACT_MAX_BYTES, stop);
-      const cut = await note(skipped);
       if (stop.aborted) {
+        for (const file of skipped) notUploaded.push(file);
         for (const file of files) notUploaded.push({ path: file.relPath, reason: 'upload_failed' });
         return true;
       }
-      if (cut || files.length === 0) return cut;
+      // Upload first: lines for skipped files on a slow log connection must not use up the deadline.
+      if (files.length === 0) return note(skipped);
       const { apiUrl, workerToken } = this.opts;
       if (!apiUrl || !workerToken)
-        return note(files.map((file) => ({ path: file.relPath, reason: 'no_api' as const })));
+        return note([...skipped, ...files.map((file) => ({ path: file.relPath, reason: 'no_api' as const }))]);
       const { failed } = await uploadArtifacts({
         apiUrl,
         token: workerToken,
@@ -471,7 +479,7 @@ export class Daemon {
         continueOnError: true,
         signal: stop,
       });
-      return note(failed.map((file) => ({ path: file, reason: 'upload_failed' as const })));
+      return note([...skipped, ...failed.map((file) => ({ path: file, reason: 'upload_failed' as const }))]);
     };
     let cutShort = false;
     try {
@@ -511,7 +519,8 @@ export class Daemon {
   }
 
   /** Best effort: a Redis failure loses the line from the job log, never the job, and the worker's file keeps it. */
-  async noteLog(jobId: string, stream: 'stdout' | 'stderr', text: string, signal?: AbortSignal): Promise<void> {
+  /** True when the line reached the job log. */
+  async noteLog(jobId: string, stream: 'stdout' | 'stderr', text: string, signal?: AbortSignal): Promise<boolean> {
     // First, before any await: the lines of a job get their offsets in the order they were written.
     const appended = await this.logWrite(this.logs.appendLog(jobId, stream, text), signal);
     const dir = path.join(this.opts.dataDir, 'logs', jobId);
@@ -528,6 +537,7 @@ export class Daemon {
         job.retentionUntil || Date.now() + (this.opts.retentionMs ?? DEFAULT_RETENTION_MS),
       );
     }
+    return appended !== null;
   }
 
   /**

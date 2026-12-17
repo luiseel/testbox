@@ -32,7 +32,7 @@ import {
   type SkippedFile,
 } from '@testbox/shared';
 import type { Daemon } from './daemon';
-import { nextState, stopIfEnded } from './job-result';
+import { nextState } from './job-result';
 import { buildJobEnv, secretsFromEnv } from './env';
 import { killProcessGroup, processStillOwnsJob, runCommand } from './executor';
 import { hasMiseConfig, miseEnv, miseExecArgv } from './mise';
@@ -457,8 +457,10 @@ class SessionRun {
         onLog: (event) => log.write(event.stream, event.text),
       });
       await log.flush();
-      stopIfEnded(await store.getJob(job.id), abort);
-      if (job.artifactGlobs.length > 0) await store.setSkipped(job.id, await this.pull(job, abort.signal));
+      if (job.artifactGlobs.length > 0) {
+        await this.daemon.stopIfEnded(job.id, abort);
+        await store.setSkipped(job.id, await this.pull(job, abort.signal));
+      }
       const latest = await store.getJob(job.id);
       if (!latest || isTerminal(latest.state)) return latest?.state ?? null;
       const next = this.endedBySession(abort.signal.reason) ?? nextState(result, latest.cancelRequested);

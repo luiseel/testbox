@@ -184,6 +184,23 @@ describe('daemon', () => {
       );
     });
 
+    it('writes the stop summary when a cancel cuts the last file line short', async () => {
+      vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('network down'));
+      const ctx = await boot(api);
+      const job = await queueJob(ctx, { command: 'echo x > out.txt', artifactGlobs: ['out.txt'] });
+      const appendLog = ctx.daemon.logs.appendLog.bind(ctx.daemon.logs);
+      vi.spyOn(ctx.daemon.logs, 'appendLog').mockImplementation((id, stream, text) => {
+        if (!text.startsWith('artifact ')) return appendLog(id, stream, text);
+        void ctx.daemon.store.requestCancel(job.id);
+        return new Promise(() => undefined);
+      });
+      await ctx.daemon.startProcessing();
+      await waitTerminal(ctx, job.id);
+      expect(await readFile(path.join(ctx.dataDir, 'logs', job.id, 'stderr.log'), 'utf8')).toContain(
+        'artifacts not uploaded: the job was stopped (cancel)',
+      );
+    });
+
     it('uploads the other files after one fails', async () => {
       const fetchSpy = vi
         .spyOn(globalThis, 'fetch')
