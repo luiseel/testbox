@@ -42,7 +42,7 @@ testbox run "<command>" --json --quiet    # any command, same flow
 - A Claude Code Bash call ends at 600 s; the default job timeout is 1800 s (`--timeout <seconds>` changes it). Run `verify` with the tool's background option (`run_in_background` in Claude Code), or pass `--detach` (the summary has the job id) and then `testbox status <job-id>` or `testbox logs <job-id> --follow`. If the harness kills the CLI anyway, the job continues; `.testbox/logs/<job-id>.log` and `testbox status` still work.
 - A profile command is fixed. For one test or one target, use `testbox run "<command>" --profile <name>`; the job gets the profile's `requires` and `artifacts`. Write the command the profile needs (for example source the same setup script).
 - Never run two `verify` calls for the same profile at once: a newer queued job cancels the older queued one (exit 13).
-- Artifacts: `testbox artifacts <job-id>` downloads them into `./.testbox/<job-id>/`.
+- Artifacts: `testbox artifacts <job-id>` downloads them into `./.testbox/<job-id>/`. Uploads are best effort: a green job can miss a file; its log then has `artifact … not uploaded`. A cancel stops the upload.
 - `testbox cancel <job-id>` stops a job.
 
 ## Sessions: many commands in one place

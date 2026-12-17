@@ -1,3 +1,4 @@
+import { once } from 'events';
 import { mkdir, appendFile } from 'fs/promises';
 import path from 'path';
 import { setTimeout as delay } from 'timers/promises';
@@ -16,13 +17,14 @@ import {
   writeRetention,
   type JobEvent,
   type JobRecord,
+  type SkippedFile,
 } from '@testbox/shared';
 import { collectArtifacts } from './artifacts';
 import { buildJobEnv, secretsFromEnv } from './env';
 import { processStillOwnsJob, runCommand, killProcessGroup } from './executor';
 import { hasMiseConfig, miseEnv, miseExecArgv } from './mise';
 import { probeRuntime } from './probe';
-import { ARTIFACT_MAX_BYTES, nextState, skippedLine } from './job-result';
+import { ARTIFACT_MAX_BYTES, ARTIFACT_UPLOAD_TIMEOUT_MS, nextState, skippedLine, stopIfEnded } from './job-result';
 import { SessionRunner } from './session-runner';
 import { uploadArtifacts } from './upload';
 
@@ -33,6 +35,8 @@ const SHUTDOWN_DRAIN_MS = 15_000;
 /** How long shutdown waits for a connection to close cleanly before it drops it. */
 const QUIT_TIMEOUT_MS = 2_000;
 const TIMED_OUT = Symbol('timed out');
+/** How long a line written after a stop (the artifact summary) may wait for the log connection. */
+const LATE_LINE_MS = 2_000;
 
 export interface DaemonOptions {
   redisUrl: string;
@@ -251,10 +255,13 @@ export class Daemon {
 
   private launch(job: JobRecord): void {
     this.inflight += 1;
-    const run = this.runAssigned(job.id).finally(() => {
-      this.inflight -= 1;
-      this.wake?.();
-    });
+    // After shutdown closes Redis, a run can still reject on it: nothing is left to tell.
+    const run = this.runAssigned(job.id)
+      .catch(() => undefined)
+      .finally(() => {
+        this.inflight -= 1;
+        this.wake?.();
+      });
     this.running.add(run);
     void run.finally(() => {
       this.running.delete(run);
@@ -324,7 +331,10 @@ export class Daemon {
       });
 
       await log.flush();
-      await this.collect(job);
+      if (job.artifactGlobs.length > 0) {
+        await this.stopIfEnded(jobId, abort);
+        await this.uploadJobArtifacts(job, jobCwd(this.opts.dataDir, job), abort.signal);
+      }
       const latest = await this.store.getJob(jobId);
       if (!latest || isTerminal(latest.state)) return;
       const next = nextState(result, latest.cancelRequested);
@@ -421,17 +431,76 @@ export class Daemon {
     }
   }
 
-  private async collect(job: JobRecord): Promise<void> {
-    if (!this.opts.apiUrl || !this.opts.workerToken || job.artifactGlobs.length === 0) return;
-    const cwd = jobCwd(this.opts.dataDir, job);
-    const { files, skipped } = await collectArtifacts(cwd, job.artifactGlobs, ARTIFACT_MAX_BYTES);
-    for (const file of skipped) await this.noteLog(job.id, 'stderr', skippedLine(file.path, file.reason));
-    await uploadArtifacts({
-      apiUrl: this.opts.apiUrl,
-      token: this.opts.workerToken,
-      jobId: job.id,
-      files,
-    });
+  /** Abort a job that ended or was cancelled; a failed read leaves it running (the upload is best effort). */
+  async stopIfEnded(jobId: string, abort: AbortController): Promise<void> {
+    if (abort.signal.aborted) return;
+    // A stop (shutdown, cancel) must not wait on a read that Redis may never answer.
+    const job = await Promise.race([
+      this.store.getJob(jobId).catch(() => undefined),
+      once(abort.signal, 'abort').then(() => undefined),
+    ]);
+    if (job !== undefined) stopIfEnded(job, abort);
+  }
+
+  /**
+   * Upload a job's artifacts from `cwd`, best effort: nothing here fails the job. Returns the files
+   * not uploaded. A stop (cancel, lost lease, shutdown) or the ARTIFACT_UPLOAD_TIMEOUT_MS deadline
+   * ends the walk, the upload and the per-file log lines at once, with one summary line instead.
+   */
+  async uploadJobArtifacts(job: JobRecord, cwd: string, signal: AbortSignal): Promise<SkippedFile[]> {
+    // One write at a time (hundreds of files must not open hundreds of descriptors), and none fails the job.
+    // A write gives up at `until`: a stuck log connection must not hold a stopped job.
+    const write = (text: string, until: AbortSignal) => this.noteLog(job.id, 'stderr', text, until).catch(() => false);
+    const deadline = AbortSignal.timeout(ARTIFACT_UPLOAD_TIMEOUT_MS);
+    const stop = AbortSignal.any([signal, deadline]);
+    const notUploaded: SkippedFile[] = [];
+    // True when the stop came before every file got its line.
+    const note = async (files: SkippedFile[]): Promise<boolean> => {
+      for (const file of files) notUploaded.push(file); // not push(...files): too many arguments for a huge list
+      for (const file of files) {
+        if (stop.aborted) return true;
+        // A stop that cut this line short also gets the summary.
+        if (!(await write(skippedLine(file.path, file.reason), stop)) && stop.aborted) return true;
+      }
+      return false;
+    };
+    // True when the stop or the deadline cut the work short.
+    const run = async (): Promise<boolean> => {
+      const { files, skipped } = await collectArtifacts(cwd, job.artifactGlobs, ARTIFACT_MAX_BYTES, stop);
+      if (stop.aborted) {
+        for (const file of skipped) notUploaded.push(file);
+        for (const file of files) notUploaded.push({ path: file.relPath, reason: 'upload_failed' });
+        return true;
+      }
+      // Upload first: lines for skipped files on a slow log connection must not use up the deadline.
+      if (files.length === 0) return note(skipped);
+      const { apiUrl, workerToken } = this.opts;
+      if (!apiUrl || !workerToken)
+        return note([...skipped, ...files.map((file) => ({ path: file.relPath, reason: 'no_api' as const }))]);
+      const { failed } = await uploadArtifacts({
+        apiUrl,
+        token: workerToken,
+        jobId: job.id,
+        files,
+        continueOnError: true,
+        signal: stop,
+      });
+      return note([...skipped, ...failed.map((file) => ({ path: file, reason: 'upload_failed' as const }))]);
+    };
+    let cutShort = false;
+    try {
+      cutShort = await run();
+    } catch (err) {
+      await write(
+        `artifacts not uploaded: ${err instanceof Error ? err.message : String(err)}`,
+        AbortSignal.timeout(LATE_LINE_MS),
+      );
+    }
+    const late = AbortSignal.timeout(LATE_LINE_MS);
+    if (cutShort && signal.aborted)
+      await write(`artifacts not uploaded: the job was stopped (${String(signal.reason)})`, late);
+    else if (cutShort) await write('artifacts not uploaded: the upload took longer than 10 minutes', late);
+    return notUploaded;
   }
 
   /** Writes log lines without waiting; `flush` waits for all of them, so a job ends with its full log. */
@@ -456,14 +525,15 @@ export class Daemon {
   }
 
   /** Best effort: a Redis failure loses the line from the job log, never the job, and the worker's file keeps it. */
-  async noteLog(jobId: string, stream: 'stdout' | 'stderr', text: string): Promise<void> {
+  /** True when the line reached the job log. */
+  async noteLog(jobId: string, stream: 'stdout' | 'stderr', text: string, signal?: AbortSignal): Promise<boolean> {
     // First, before any await: the lines of a job get their offsets in the order they were written.
-    const appended = await this.logWrite(this.logs.appendLog(jobId, stream, text));
+    const appended = await this.logWrite(this.logs.appendLog(jobId, stream, text), signal);
     const dir = path.join(this.opts.dataDir, 'logs', jobId);
     await mkdir(dir, { recursive: true });
     await appendFile(path.join(dir, stream === 'stdout' ? 'stdout.log' : 'stderr.log'), `${text}\n`);
     // Unknown when Redis fails: keep the file for the default time rather than forever.
-    const read = appended ? await this.logWrite(this.logs.getJob(jobId)) : null;
+    const read = appended ? await this.logWrite(this.logs.getJob(jobId), signal) : null;
     const job = read ? read.value : { retentionUntil: 0 };
     if (job) {
       await writeRetention(
@@ -473,17 +543,19 @@ export class Daemon {
         job.retentionUntil || Date.now() + (this.opts.retentionMs ?? DEFAULT_RETENTION_MS),
       );
     }
+    return appended !== null;
   }
 
   /**
    * The result of a call on the log connection, or null when it failed or passed its deadline. A late
    * call is on a connection that stopped answering, which ioredis does not notice: start a new one.
+   * `signal` gives up on the call sooner (null), without resetting the connection.
    */
-  private async logWrite<T>(call: Promise<T>): Promise<{ value: T } | null> {
+  private async logWrite<T>(call: Promise<T>, signal?: AbortSignal): Promise<{ value: T } | null> {
     const cancel = new AbortController();
     const timeout = delay(this.opts.logWriteTimeoutMs ?? LOG_WRITE_TIMEOUT_MS, TIMED_OUT, {
       ref: false,
-      signal: cancel.signal,
+      signal: signal ? AbortSignal.any([cancel.signal, signal]) : cancel.signal,
     }).catch(() => null);
     const result = await Promise.race([
       call.then(

@@ -2,7 +2,7 @@ import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import IORedis from 'ioredis';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createId,
   createSession,
@@ -35,6 +35,7 @@ interface Ctx {
 describe('session runner', () => {
   const open: Array<() => Promise<void>> = [];
   afterEach(async () => {
+    vi.restoreAllMocks();
     for (const close of open.splice(0).reverse()) await close();
   });
 
@@ -316,6 +317,16 @@ describe('session runner', () => {
     );
     const log = (await ctx.daemon.store.readLogs(job.id, 1)).map((line) => line.line).join('\n');
     expect(log).toContain('artifact out/big.bin not uploaded: it is larger than 50 MB');
+  });
+
+  it('keeps the result of the command when the list of files not uploaded cannot be saved', async () => {
+    const ctx = await boot();
+    const session = await startSession(ctx);
+    await ctx.daemon.startProcessing();
+    await waitSession(ctx, session.id, (s) => s.state === 'ready');
+    vi.spyOn(ctx.daemon.store, 'setSkipped').mockRejectedValue(new Error('redis down'));
+    const job = await exec(ctx, session, 'echo hi > out.txt', { pull: ['out.txt'] });
+    expect((await waitTerminal(ctx, job.id)).state).toBe('succeeded');
   });
 });
 
