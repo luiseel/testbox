@@ -166,6 +166,24 @@ describe('daemon', () => {
       expect(lines.filter((line) => line.startsWith('artifact '))).toEqual([]);
     });
 
+    it('ends a cancelled job promptly while its log writes never get an answer', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 201 }));
+      const ctx = await boot(api);
+      const job = await queueJob(ctx, {
+        command: 'echo x > out.txt; echo ready; sleep 10',
+        artifactGlobs: ['out.txt'],
+      });
+      await ctx.daemon.startProcessing();
+      await waitFor(async () => (await ctx.daemon.store.readLogs(job.id, 0)).some((log) => log.line === 'ready'));
+      vi.spyOn(ctx.daemon.logs, 'appendLog').mockImplementation(() => new Promise(() => undefined));
+      await ctx.daemon.store.requestCancel(job.id);
+      const ended = await waitTerminal(ctx, job.id);
+      expect(ended.state).toBe('cancelled');
+      expect(await readFile(path.join(ctx.dataDir, 'logs', job.id, 'stderr.log'), 'utf8')).toContain(
+        'artifacts not uploaded: the job was stopped (cancel)',
+      );
+    });
+
     it('uploads the other files after one fails', async () => {
       const fetchSpy = vi
         .spyOn(globalThis, 'fetch')

@@ -42,6 +42,7 @@ export async function collectArtifacts(
   }
 
   async function walk(dir: string, relDir: string, force: boolean): Promise<void> {
+    if (signal?.aborted) return;
     let entries;
     try {
       entries = await readdir(dir, { withFileTypes: true });
