@@ -1,4 +1,4 @@
-import { access, chmod, mkdir, mkdtemp, rm, writeFile } from 'fs/promises';
+import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -82,7 +82,8 @@ describe('daemon', () => {
       command: 'while [ ! -f go.marker ]; do sleep 0.05; done; echo first; echo last; sleep 2',
     });
     await ctx.daemon.startProcessing();
-    await waitFor(async () => (await ctx.daemon.store.getJob(job.id))?.state === 'running');
+    // The pgid is set once the command runs, after the running transition and its follow-up writes.
+    await waitFor(async () => (await ctx.daemon.store.getJob(job.id))?.pgid != null);
     // Heartbeats, leases and transitions use this connection; log writes must not queue behind them.
     const blocker = `${ctx.prefix}:blocker`;
     const held = ctx.daemon.store.redis.blpop(blocker, 10);
@@ -101,6 +102,15 @@ describe('daemon', () => {
       await ctx.daemon.logs.redis.lpush(blocker, 'go');
       await held;
     }
+  });
+
+  it('ends a job whose log writes never get an answer', async () => {
+    const ctx = await boot({ logWriteTimeoutMs: 200 });
+    vi.spyOn(ctx.daemon.logs, 'appendLog').mockImplementation(() => new Promise(() => undefined));
+    const job = await queueJob(ctx, { command: 'echo kept' });
+    await ctx.daemon.handleJob(job.id);
+    expect((await ctx.daemon.store.getJob(job.id))?.state).toBe('succeeded');
+    expect(await readFile(path.join(ctx.dataDir, 'logs', job.id, 'stdout.log'), 'utf8')).toBe('kept\n');
   });
 
   it('ends a running job as cancelled when a cancel is requested', async () => {
