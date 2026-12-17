@@ -1,5 +1,6 @@
 import { mkdir, appendFile } from 'fs/promises';
 import path from 'path';
+import { setTimeout as delay } from 'timers/promises';
 import IORedis from 'ioredis';
 import {
   buildShellSpawn,
@@ -25,6 +26,14 @@ import { ARTIFACT_MAX_BYTES, nextState, skippedLine } from './job-result';
 import { SessionRunner } from './session-runner';
 import { uploadArtifacts } from './upload';
 
+/** A log write still unanswered after this is on a connection that stopped answering: give up on it. */
+const LOG_WRITE_TIMEOUT_MS = 5 * 60 * 1000;
+/** How long shutdown waits for jobs to end; launchd kills a LaunchAgent 20 s after SIGTERM. */
+const SHUTDOWN_DRAIN_MS = 15_000;
+/** How long shutdown waits for a connection to close cleanly before it drops it. */
+const QUIT_TIMEOUT_MS = 2_000;
+const TIMED_OUT = Symbol('timed out');
+
 export interface DaemonOptions {
   redisUrl: string;
   keyPrefix: string;
@@ -39,6 +48,7 @@ export interface DaemonOptions {
   heartbeatTtlMs?: number;
   pollMs?: number;
   graceMs?: number;
+  logWriteTimeoutMs?: number;
   /** How long a session teardown command can run. */
   teardownTimeoutMs?: number;
   /** How often the session runner looks at its sessions when no event comes. */
@@ -53,6 +63,12 @@ export interface DaemonOptions {
 
 export class Daemon {
   readonly store: JobStore;
+  /**
+   * Job log writes, on their own connection: a build that prints thousands of lines queues thousands
+   * of them, and a heartbeat or lease renewal stuck behind them misses its deadline.
+   */
+  readonly logs: JobStore;
+  private readonly logsRedis: IORedis;
   readonly sessions: SessionRunner;
   private readonly redis: IORedis;
   private sub: IORedis | null = null;
@@ -75,6 +91,10 @@ export class Daemon {
     this.redis = new IORedis(opts.redisUrl, { maxRetriesPerRequest: null });
     this.redis.on('error', (err: Error) => this.redisError(err));
     this.store = new JobStore(this.redis, opts.keyPrefix);
+    // Default retries: while Redis is unreachable, log writes fail instead of waiting forever.
+    this.logsRedis = new IORedis(opts.redisUrl);
+    this.logsRedis.on('error', (err: Error) => this.redisError(err));
+    this.logs = new JobStore(this.logsRedis, opts.keyPrefix);
     this.env = opts.env ?? process.env;
     this.sessions = new SessionRunner(this);
   }
@@ -193,12 +213,22 @@ export class Daemon {
     // No teardown here: the service manager can kill this process at any time. The next start runs it.
     this.sessions.crash();
     for (const abort of this.aborts.values()) abort.abort('shutdown');
-    if (this.pumpPromise) await this.pumpPromise;
-    await this.sessions.drain();
-    await Promise.allSettled(this.running);
-    if (this.sub) await this.sub.quit();
+    const drained = (async () => {
+      if (this.pumpPromise) await this.pumpPromise;
+      await this.sessions.drain();
+      await Promise.allSettled(this.running);
+    })().catch(() => undefined);
+    // With Redis down, the jobs wait for it forever. Past the bound, dropping the connections fails what still waits.
+    await Promise.race([drained, delay(SHUTDOWN_DRAIN_MS, undefined, { ref: false })]);
+    const clients = [this.sub, this.redis, this.logsRedis].filter((client) => client !== null);
     this.sub = null;
-    await this.redis.quit();
+    // quit() waits for Redis, forever when it is down: give it a moment, then drop the connection.
+    await Promise.allSettled(
+      clients.map(async (client) => {
+        await Promise.race([client.quit().catch(() => undefined), delay(QUIT_TIMEOUT_MS, undefined, { ref: false })]);
+        client.disconnect();
+      }),
+    );
   }
 
   private async pump(): Promise<void> {
@@ -251,14 +281,14 @@ export class Daemon {
     if (this.stopping) abort.abort('shutdown');
     const renew = setInterval(
       () => {
-        void this.renew(jobId, abort);
+        void this.renew(jobId, abort).catch(() => undefined);
       },
       Math.max(50, Math.floor(this.leaseMs / 3)),
     );
     const stopRenew = () => clearInterval(renew);
     this.renewals.set(jobId, stopRenew);
     // The claim can end close to its lease on a slow link; do not wait a full interval.
-    void this.renew(jobId, abort);
+    void this.renew(jobId, abort).catch(() => undefined);
 
     try {
       const job = await this.requireJob(jobId);
@@ -425,12 +455,16 @@ export class Daemon {
     };
   }
 
+  /** Best effort: a Redis failure loses the line from the job log, never the job, and the worker's file keeps it. */
   async noteLog(jobId: string, stream: 'stdout' | 'stderr', text: string): Promise<void> {
-    await this.store.appendLog(jobId, stream, text);
+    // First, before any await: the lines of a job get their offsets in the order they were written.
+    const appended = await this.logWrite(this.logs.appendLog(jobId, stream, text));
     const dir = path.join(this.opts.dataDir, 'logs', jobId);
     await mkdir(dir, { recursive: true });
     await appendFile(path.join(dir, stream === 'stdout' ? 'stdout.log' : 'stderr.log'), `${text}\n`);
-    const job = await this.store.getJob(jobId);
+    // Unknown when Redis fails: keep the file for the default time rather than forever.
+    const read = appended ? await this.logWrite(this.logs.getJob(jobId)) : null;
+    const job = read ? read.value : { retentionUntil: 0 };
     if (job) {
       await writeRetention(
         this.opts.dataDir,
@@ -439,6 +473,29 @@ export class Daemon {
         job.retentionUntil || Date.now() + (this.opts.retentionMs ?? DEFAULT_RETENTION_MS),
       );
     }
+  }
+
+  /**
+   * The result of a call on the log connection, or null when it failed or passed its deadline. A late
+   * call is on a connection that stopped answering, which ioredis does not notice: start a new one.
+   */
+  private async logWrite<T>(call: Promise<T>): Promise<{ value: T } | null> {
+    const cancel = new AbortController();
+    const timeout = delay(this.opts.logWriteTimeoutMs ?? LOG_WRITE_TIMEOUT_MS, TIMED_OUT, {
+      ref: false,
+      signal: cancel.signal,
+    }).catch(() => null);
+    const result = await Promise.race([
+      call.then(
+        (value) => ({ value }),
+        () => null,
+      ),
+      timeout,
+    ]);
+    cancel.abort();
+    if (result !== TIMED_OUT) return result;
+    if (this.logsRedis.status === 'ready') this.logsRedis.disconnect(true);
+    return null;
   }
 
   private async renew(jobId: string, abort: AbortController): Promise<void> {

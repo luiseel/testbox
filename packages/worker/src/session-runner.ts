@@ -285,6 +285,8 @@ class SessionRun {
     const renew = async () => {
       if (this.dead) return;
       const renewed = await renewSessionLease(store, this.session.id, this.daemon.opts.workerId, Date.now() + leaseMs);
+      // A crash while the renewal was out: no writes after it.
+      if (this.dead) return;
       // The API expired the session (this worker was too slow): end it here too.
       if (!renewed.ok) void this.end({ state: 'expired', reason: 'expired', error: 'worker lost' });
     };
