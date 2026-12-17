@@ -124,6 +124,39 @@ describe('daemon', () => {
     expect(ended.error).toBe('cancelled');
   });
 
+  describe('artifacts', () => {
+    const api = { apiUrl: 'http://api.test', workerToken: 'token' };
+
+    it('uploads nothing for a job cancelled while it runs, and still ends it as cancelled', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 201 }));
+      const ctx = await boot(api);
+      const job = await queueJob(ctx, {
+        command: 'echo x > out.txt; echo ready; sleep 10',
+        artifactGlobs: ['out.txt'],
+      });
+      await ctx.daemon.startProcessing();
+      // Cancel only once the file exists: a cancel before the spawn would leave no artifact to skip.
+      await waitFor(async () => (await ctx.daemon.store.readLogs(job.id, 0)).some((log) => log.line === 'ready'));
+      await ctx.daemon.store.requestCancel(job.id);
+      const ended = await waitTerminal(ctx, job.id);
+      expect(ended.state).toBe('cancelled');
+      expect(fetchSpy).not.toHaveBeenCalled();
+      const lines = (await ctx.daemon.store.readLogs(job.id, 0)).map((log) => log.line);
+      expect(lines).toContain('artifact out.txt not uploaded: the upload failed');
+    });
+
+    it('keeps the exit state of a job whose upload fails, and logs the file', async () => {
+      vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('network down'));
+      const ctx = await boot(api);
+      const job = await queueJob(ctx, { command: 'echo x > out.txt', artifactGlobs: ['out.txt'] });
+      await ctx.daemon.startProcessing();
+      const ended = await waitTerminal(ctx, job.id);
+      expect(ended.state).toBe('succeeded');
+      const lines = (await ctx.daemon.store.readLogs(job.id, 0)).map((log) => log.line);
+      expect(lines).toContain('artifact out.txt not uploaded: the upload failed');
+    });
+  });
+
   it('writes every log line before the terminal state, even when the store is slow', async () => {
     const ctx = await boot();
     const appendLog = ctx.daemon.logs.appendLog.bind(ctx.daemon.logs);
@@ -222,7 +255,13 @@ interface Ctx {
 /** Writes a snapshot under the data dir and queues a job for it. */
 async function queueJob(
   ctx: Ctx,
-  opts: { command: string; timeoutMs?: number; cancelRequested?: boolean; files?: Record<string, string> },
+  opts: {
+    command: string;
+    timeoutMs?: number;
+    cancelRequested?: boolean;
+    files?: Record<string, string>;
+    artifactGlobs?: string[];
+  },
 ): Promise<JobRecord> {
   const id = createId('job');
   const snapshotId = createId('snap');
@@ -244,7 +283,7 @@ async function queueJob(
     ownerId: OWNER_ID,
     command: opts.command,
     profile: 'unit',
-    artifactGlobs: [],
+    artifactGlobs: opts.artifactGlobs ?? [],
     requires: [],
     priority: 0,
     timeoutMs: opts.timeoutMs ?? 20_000,

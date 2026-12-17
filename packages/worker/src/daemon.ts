@@ -324,7 +324,7 @@ export class Daemon {
       });
 
       await log.flush();
-      await this.collect(job);
+      await this.collect(job, abort.signal);
       const latest = await this.store.getJob(jobId);
       if (!latest || isTerminal(latest.state)) return;
       const next = nextState(result, latest.cancelRequested);
@@ -421,17 +421,21 @@ export class Daemon {
     }
   }
 
-  private async collect(job: JobRecord): Promise<void> {
+  /** A cancel stops the upload (the files not sent are logged); a failed upload does not fail the job. */
+  private async collect(job: JobRecord, signal: AbortSignal): Promise<void> {
     if (!this.opts.apiUrl || !this.opts.workerToken || job.artifactGlobs.length === 0) return;
     const cwd = jobCwd(this.opts.dataDir, job);
     const { files, skipped } = await collectArtifacts(cwd, job.artifactGlobs, ARTIFACT_MAX_BYTES);
     for (const file of skipped) await this.noteLog(job.id, 'stderr', skippedLine(file.path, file.reason));
-    await uploadArtifacts({
+    const { failed } = await uploadArtifacts({
       apiUrl: this.opts.apiUrl,
       token: this.opts.workerToken,
       jobId: job.id,
       files,
+      continueOnError: true,
+      signal,
     });
+    for (const file of failed) await this.noteLog(job.id, 'stderr', skippedLine(file, 'upload_failed'));
   }
 
   /** Writes log lines without waiting; `flush` waits for all of them, so a job ends with its full log. */
