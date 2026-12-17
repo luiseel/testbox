@@ -31,15 +31,13 @@ import {
   type SessionRecord,
   type SkippedFile,
 } from '@testbox/shared';
-import { collectArtifacts } from './artifacts';
 import type { Daemon } from './daemon';
-import { ARTIFACT_MAX_BYTES, nextState, skippedLine } from './job-result';
+import { nextState } from './job-result';
 import { buildJobEnv, secretsFromEnv } from './env';
 import { killProcessGroup, processStillOwnsJob, runCommand } from './executor';
 import { hasMiseConfig, miseEnv, miseExecArgv } from './mise';
 import { probeRuntime } from './probe';
 import { readSessionEnv } from './session-env';
-import { uploadArtifacts } from './upload';
 
 const execFileAsync = promisify(execFile);
 
@@ -613,24 +611,7 @@ class SessionRun {
 
   /** Upload the files of `--pull`. A file that does not reach the API is in `skipped`; the command result stays. */
   private async pull(job: JobRecord, signal: AbortSignal): Promise<SkippedFile[]> {
-    const { apiUrl, workerToken } = this.daemon.opts;
-    const { files, skipped } = await collectArtifacts(this.cwd, job.artifactGlobs, ARTIFACT_MAX_BYTES);
-    const all = [...skipped];
-    if (!apiUrl || !workerToken) {
-      all.push(...files.map((file) => ({ path: file.relPath, reason: 'no_api' as const })));
-    } else {
-      const { failed } = await uploadArtifacts({
-        apiUrl,
-        token: workerToken,
-        jobId: job.id,
-        files,
-        continueOnError: true,
-        signal,
-      });
-      all.push(...failed.map((file) => ({ path: file, reason: 'upload_failed' as const })));
-    }
-    for (const file of all) await this.daemon.noteLog(job.id, 'stderr', skippedLine(file.path, file.reason));
-    return all;
+    return this.daemon.uploadJobArtifacts(job, this.cwd, signal);
   }
 
   /**

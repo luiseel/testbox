@@ -3,6 +3,9 @@ import type { JobState } from '@testbox/shared';
 /** The largest file the worker uploads as an artifact; the API refuses a larger one. */
 export const ARTIFACT_MAX_BYTES = 50 * 1024 * 1024;
 
+/** How long a job's artifact upload may take, so an unreachable API cannot hold the job and its slot. */
+export const ARTIFACT_UPLOAD_TIMEOUT_MS = 10 * 60 * 1000;
+
 /** The log line for an artifact the worker did not upload. */
 export function skippedLine(file: string, reason: string): string {
   const why =

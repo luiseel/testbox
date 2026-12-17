@@ -142,7 +142,43 @@ describe('daemon', () => {
       expect(ended.state).toBe('cancelled');
       expect(fetchSpy).not.toHaveBeenCalled();
       const lines = (await ctx.daemon.store.readLogs(job.id, 0)).map((log) => log.line);
-      expect(lines).toContain('artifact out.txt not uploaded: the upload failed');
+      expect(lines).toContain('artifacts not uploaded: the job was stopped (cancel)');
+    });
+
+    it('stops the upload at a cancel: the request in flight aborts and no later file is sent', async () => {
+      let cancel = () => {};
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
+        (_url, init) =>
+          new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+            cancel();
+          }),
+      );
+      const ctx = await boot(api);
+      const job = await queueJob(ctx, { command: 'echo a > a.txt; echo b > b.txt', artifactGlobs: ['a.txt', 'b.txt'] });
+      cancel = () => void ctx.daemon.store.requestCancel(job.id);
+      await ctx.daemon.startProcessing();
+      const ended = await waitTerminal(ctx, job.id);
+      expect(ended.state).toBe('cancelled');
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      const lines = (await ctx.daemon.store.readLogs(job.id, 0)).map((log) => log.line);
+      expect(lines).toContain('artifacts not uploaded: the job was stopped (cancel)');
+      expect(lines.filter((line) => line.startsWith('artifact '))).toEqual([]);
+    });
+
+    it('uploads the other files after one fails', async () => {
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockRejectedValueOnce(new Error('network down'))
+        .mockResolvedValue(new Response(null, { status: 201 }));
+      const ctx = await boot(api);
+      const job = await queueJob(ctx, { command: 'echo a > a.txt; echo b > b.txt', artifactGlobs: ['a.txt', 'b.txt'] });
+      await ctx.daemon.startProcessing();
+      const ended = await waitTerminal(ctx, job.id);
+      expect(ended.state).toBe('succeeded');
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      const lines = (await ctx.daemon.store.readLogs(job.id, 0)).map((log) => log.line);
+      expect(lines.filter((line) => line.endsWith('not uploaded: the upload failed'))).toHaveLength(1);
     });
 
     it('keeps the exit state of a job whose upload fails, and logs the file', async () => {
