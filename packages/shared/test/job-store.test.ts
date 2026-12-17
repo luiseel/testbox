@@ -191,6 +191,25 @@ describe('job store', () => {
       });
       expect(await store.expireLeases(5000)).toEqual([]);
       expect((await store.getJob(record.id))?.state).toBe('assigned');
+      expect(await store.transition(record.id, ['assigned'], 'timed_out', { error: 'lease_expired' }, 5000)).toEqual({
+        ok: false,
+        reason: 'alive',
+      });
+    } finally {
+      await close();
+    }
+  });
+
+  it('does not expire a job that has no lease', async () => {
+    const { store, close } = await openStore();
+    try {
+      const record = baseJob(store.prefix);
+      await store.createJob(record);
+      await store.transition(record.id, ['queued'], 'assigned', { workerId: 'w1' });
+      expect(await store.transition(record.id, ['assigned'], 'timed_out', {}, 5000)).toEqual({
+        ok: false,
+        reason: 'alive',
+      });
     } finally {
       await close();
     }

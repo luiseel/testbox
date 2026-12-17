@@ -40,7 +40,7 @@ end
 local leaseBy = ARGV[4 + n * 2]
 if leaseBy and leaseBy ~= '' then
   local lease = tonumber(redis.call('HGET', key, 'leaseExpiresAt') or '')
-  if lease and lease > tonumber(leaseBy) then
+  if not lease or lease > tonumber(leaseBy) then
     return {'alive', state}
   end
 end
@@ -365,7 +365,7 @@ export class JobStore {
       leaseExpiredBy === undefined ? '' : String(leaseExpiredBy),
     )) as [string, string];
     const ok = result[0] === 'ok';
-    if (!ok) return { ok: false, reason: result[0] === 'terminal' ? 'terminal' : result[1] || result[0] };
+    if (!ok) return { ok: false, reason: result[0] === 'mismatch' ? result[1] || result[0] : result[0] };
     const job = await this.getJob(id);
     if (job?.queueKey) await this.redis.srem(job.queueKey, id);
     if (to === 'assigned' || to === 'running') await this.redis.sadd(this.k('active'), id);

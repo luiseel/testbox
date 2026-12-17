@@ -55,7 +55,8 @@ describe('daemon', () => {
 
   it('keeps heartbeating and renewing the lease while its log writes are held up', async () => {
     const ctx = await boot({ heartbeatMs: 100, leaseMs: 600 });
-    const job = await queueJob(ctx, { command: 'sleep 5' });
+    // Output while the log connection is held: its writes queue there, as in a flood.
+    const job = await queueJob(ctx, { command: 'for i in $(seq 1 100); do echo tick; sleep 0.05; done' });
     await ctx.daemon.startProcessing();
     await waitFor(async () => (await ctx.daemon.store.getJob(job.id))?.state === 'running');
     // A BLPOP on an empty list holds the log connection, as a flood of log writes does.
@@ -76,14 +77,26 @@ describe('daemon', () => {
 
   it('writes job log lines while its main connection is held up', async () => {
     const ctx = await boot();
-    const job = await queueJob(ctx, { command: 'sleep 0.5; echo first; echo last; sleep 2' });
+    // The job prints only once the main connection is held.
+    const job = await queueJob(ctx, {
+      command: 'while [ ! -f go.marker ]; do sleep 0.05; done; echo first; echo last; sleep 2',
+    });
     await ctx.daemon.startProcessing();
     await waitFor(async () => (await ctx.daemon.store.getJob(job.id))?.state === 'running');
     // Heartbeats, leases and transitions use this connection; log writes must not queue behind them.
     const blocker = `${ctx.prefix}:blocker`;
     const held = ctx.daemon.store.redis.blpop(blocker, 10);
     try {
+      await writeFile(path.join(ctx.dataDir, job.snapshotRelPath, 'go.marker'), '');
       await waitFor(async () => (await ctx.daemon.logs.readLogs(job.id, 0)).some((row) => row.line === 'last'), 5_000);
+      // All of a log write, its retention lookup too, finishes without the main connection.
+      const noted = ctx.daemon.noteLog(job.id, 'stderr', 'direct');
+      await Promise.race([
+        noted,
+        delay(2_000).then(() => {
+          throw new Error('noteLog waited for the main connection');
+        }),
+      ]);
     } finally {
       await ctx.daemon.logs.redis.lpush(blocker, 'go');
       await held;
@@ -103,8 +116,8 @@ describe('daemon', () => {
 
   it('writes every log line before the terminal state, even when the store is slow', async () => {
     const ctx = await boot();
-    const appendLog = ctx.daemon.store.appendLog.bind(ctx.daemon.store);
-    vi.spyOn(ctx.daemon.store, 'appendLog').mockImplementation(async (...args) => {
+    const appendLog = ctx.daemon.logs.appendLog.bind(ctx.daemon.logs);
+    const slow = vi.spyOn(ctx.daemon.logs, 'appendLog').mockImplementation(async (...args) => {
       await delay(150);
       return appendLog(...args);
     });
@@ -113,6 +126,7 @@ describe('daemon', () => {
     expect((await ctx.daemon.store.getJob(job.id))?.state).toBe('succeeded');
     const lines = (await ctx.daemon.store.readLogs(job.id, 0)).map((log) => log.line);
     expect(lines.sort()).toEqual(Array.from({ length: 20 }, (_, i) => `line${i + 1}`).sort());
+    expect(slow).toHaveBeenCalled();
   });
 
   it('renews the lease while the job runs and stops renewing when it ends', async () => {

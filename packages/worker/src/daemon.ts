@@ -1,5 +1,6 @@
 import { mkdir, appendFile } from 'fs/promises';
 import path from 'path';
+import { setTimeout as delay } from 'timers/promises';
 import IORedis from 'ioredis';
 import {
   buildShellSpawn,
@@ -25,7 +26,10 @@ import { ARTIFACT_MAX_BYTES, nextState, skippedLine } from './job-result';
 import { SessionRunner } from './session-runner';
 import { uploadArtifacts } from './upload';
 
-const LOG_WRITE_TIMEOUT_MS = 5 * 60 * 1000;
+/** A log connection that gets no reply for this long, with writes waiting, is dead: drop it and reconnect. */
+const LOG_SOCKET_TIMEOUT_MS = 30_000;
+/** How long shutdown waits for a connection to close cleanly before it drops it. */
+const QUIT_TIMEOUT_MS = 2_000;
 
 export interface DaemonOptions {
   redisUrl: string;
@@ -83,8 +87,9 @@ export class Daemon {
     this.redis = new IORedis(opts.redisUrl, { maxRetriesPerRequest: null });
     this.redis.on('error', (err: Error) => this.redisError(err));
     this.store = new JobStore(this.redis, opts.keyPrefix);
-    // A backlog drains in seconds; a write that waits 5 minutes is on a dead socket, and failing it lets the job end.
-    this.logsRedis = new IORedis(opts.redisUrl, { maxRetriesPerRequest: null, commandTimeout: LOG_WRITE_TIMEOUT_MS });
+    // A backlog keeps replies coming, so only a dead socket trips the timeout. Writes fail after ioredis's
+    // default retries instead of waiting forever: logs are best effort, and a job must still end.
+    this.logsRedis = new IORedis(opts.redisUrl, { socketTimeout: LOG_SOCKET_TIMEOUT_MS });
     this.logsRedis.on('error', (err: Error) => this.redisError(err));
     this.logs = new JobStore(this.logsRedis, opts.keyPrefix);
     this.env = opts.env ?? process.env;
@@ -210,7 +215,13 @@ export class Daemon {
     await Promise.allSettled(this.running);
     const clients = [this.sub, this.redis, this.logsRedis].filter((client) => client !== null);
     this.sub = null;
-    await Promise.allSettled(clients.map((client) => client.quit()));
+    // quit() waits for Redis, forever when it is down: give it a moment, then drop the connection.
+    await Promise.allSettled(
+      clients.map(async (client) => {
+        await Promise.race([client.quit().catch(() => undefined), delay(QUIT_TIMEOUT_MS, undefined, { ref: false })]);
+        client.disconnect();
+      }),
+    );
   }
 
   private async pump(): Promise<void> {
@@ -437,12 +448,15 @@ export class Daemon {
     };
   }
 
+  /** Best effort: a Redis failure loses the line from the job log, never the job, and the worker's file keeps it. */
   async noteLog(jobId: string, stream: 'stdout' | 'stderr', text: string): Promise<void> {
-    await this.logs.appendLog(jobId, stream, text);
+    // First, before any await: the lines of a job get their offsets in the order they were written.
+    await this.logs.appendLog(jobId, stream, text).catch(() => undefined);
     const dir = path.join(this.opts.dataDir, 'logs', jobId);
     await mkdir(dir, { recursive: true });
     await appendFile(path.join(dir, stream === 'stdout' ? 'stdout.log' : 'stderr.log'), `${text}\n`);
-    const job = await this.logs.getJob(jobId);
+    // Unknown when Redis fails: keep the file for the default time rather than forever.
+    const job = await this.logs.getJob(jobId).catch(() => ({ retentionUntil: 0 }));
     if (job) {
       await writeRetention(
         this.opts.dataDir,
