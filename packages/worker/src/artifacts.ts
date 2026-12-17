@@ -42,7 +42,6 @@ export async function collectArtifacts(
   }
 
   async function walk(dir: string, relDir: string, force: boolean): Promise<void> {
-    if (signal?.aborted) return;
     let entries;
     try {
       entries = await readdir(dir, { withFileTypes: true });
@@ -50,6 +49,7 @@ export async function collectArtifacts(
       return;
     }
     for (const entry of entries) {
+      if (signal?.aborted) return;
       const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
       const abs = path.join(dir, entry.name);
       if (entry.isDirectory()) {

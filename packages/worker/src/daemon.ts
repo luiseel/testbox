@@ -425,33 +425,33 @@ export class Daemon {
   }
 
   /**
-   * Upload a job's artifacts from `cwd`, best effort: nothing here fails the job. A stopped job
-   * (cancel, lost lease, shutdown) uploads nothing more and logs one line, not one per file; the
-   * upload as a whole ends after ARTIFACT_UPLOAD_TIMEOUT_MS. Returns the files not uploaded.
+   * Upload a job's artifacts from `cwd`, best effort: nothing here fails the job. Returns the files
+   * not uploaded. A stop (cancel, lost lease, shutdown) or the ARTIFACT_UPLOAD_TIMEOUT_MS deadline
+   * ends the walk, the upload and the per-file log lines at once, with one summary line instead.
    */
   async uploadJobArtifacts(job: JobRecord, cwd: string, signal: AbortSignal): Promise<SkippedFile[]> {
     // One write at a time (hundreds of files must not open hundreds of descriptors), and none fails the job.
     const write = (text: string) => this.noteLog(job.id, 'stderr', text).catch(() => undefined);
+    const deadline = AbortSignal.timeout(ARTIFACT_UPLOAD_TIMEOUT_MS);
+    const stop = AbortSignal.any([signal, deadline]);
     const notUploaded: SkippedFile[] = [];
-    const note = async (file: SkippedFile) => {
-      notUploaded.push(file);
-      await write(skippedLine(file.path, file.reason));
-    };
-    const stopped = () => write(`artifacts not uploaded: the job was stopped (${String(signal.reason)})`);
-    try {
-      const deadline = AbortSignal.timeout(ARTIFACT_UPLOAD_TIMEOUT_MS);
-      const stop = AbortSignal.any([signal, deadline]);
-      const { files, skipped } = await collectArtifacts(cwd, job.artifactGlobs, ARTIFACT_MAX_BYTES, stop);
-      if (signal.aborted) {
-        await stopped();
-        return notUploaded;
+    const note = async (files: SkippedFile[]) => {
+      notUploaded.push(...files);
+      for (const file of files) {
+        if (stop.aborted) return;
+        await write(skippedLine(file.path, file.reason));
       }
-      for (const file of skipped) await note(file);
-      if (files.length === 0) return notUploaded;
+    };
+    // True when the stop or the deadline cut the work short.
+    const run = async (): Promise<boolean> => {
+      const { files, skipped } = await collectArtifacts(cwd, job.artifactGlobs, ARTIFACT_MAX_BYTES, stop);
+      await note(skipped);
+      if (stop.aborted) return true;
+      if (files.length === 0) return false;
       const { apiUrl, workerToken } = this.opts;
       if (!apiUrl || !workerToken) {
-        for (const file of files) await note({ path: file.relPath, reason: 'no_api' });
-        return notUploaded;
+        await note(files.map((file) => ({ path: file.relPath, reason: 'no_api' as const })));
+        return stop.aborted;
       }
       const { failed } = await uploadArtifacts({
         apiUrl,
@@ -461,15 +461,18 @@ export class Daemon {
         continueOnError: true,
         signal: stop,
       });
-      if (failed.length === 0) return notUploaded;
-      if (signal.aborted) await stopped();
-      else if (deadline.aborted) {
-        notUploaded.push(...failed.map((file) => ({ path: file, reason: 'upload_failed' as const })));
-        await write(`${failed.length} artifact(s) not uploaded: the upload took longer than 10 minutes`);
-      } else for (const file of failed) await note({ path: file, reason: 'upload_failed' });
+      await note(failed.map((file) => ({ path: file, reason: 'upload_failed' as const })));
+      return stop.aborted && failed.length > 0;
+    };
+    let cutShort = false;
+    try {
+      cutShort = await run();
     } catch (err) {
       await write(`artifacts not uploaded: ${err instanceof Error ? err.message : String(err)}`);
     }
+    if (cutShort && signal.aborted)
+      await write(`artifacts not uploaded: the job was stopped (${String(signal.reason)})`);
+    else if (cutShort) await write('artifacts not uploaded: the upload took longer than 10 minutes');
     return notUploaded;
   }
 
